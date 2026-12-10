@@ -54,8 +54,13 @@ needed. Some particularly valuable contributions:
 - Changes that weaken security guarantees (e.g., removing the
   small-subgroup attack check, accepting unsigned prekeys, disabling
   AEAD binding).
-- Native dependencies (Platform Channels, FFI, native libraries).
-  This library's value is being Pure Dart with zero native code.
+- Native dependencies (Platform Channels, FFI, native libraries) in the
+  default backend, which stays Pure Dart with zero native code. The
+  optional native primitive backend is planned by the maintainer
+  (SECURITY.md, R-3); discuss before contributing to it.
+- A cryptographic primitive implemented in Dart — including post-quantum
+  ones such as ML-KEM. Such pull requests are declined; see SECURITY.md,
+  "Cryptographic Implementation Policy".
 - Telemetry, analytics, or any code that exfiltrates data.
 - Changes to the license without prior discussion.
 

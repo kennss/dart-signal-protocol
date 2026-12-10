@@ -72,6 +72,15 @@ These MUST hold at all times. Violations are security bugs:
 
 ---
 
+## Cryptographic Implementation Policy
+
+- **This library implements protocols, not primitives.** X3DH, the Double Ratchet, Sender Key, Sealed Sender and Identity Binding are our code, and we are responsible for them; they have had internal reviews only (see Security Audit History).
+- **A primitive enters only as an existing implementation that has been publicly audited or formally verified and is maintained** — never written or ported here.
+- **Present exception, stated:** the primitives come from pinenacl (a Dart port of TweetNaCl; no public audit known to us) and `package:crypto`. No other primitive is added on these terms; R-3 plans a native backend.
+- **Post-quantum: no pure-Dart ML-KEM, or any other post-quantum primitive in Dart — ours or a third party's.** ML-KEM is where timing leaks have been exploited in practice (KyberSlash: secret-dependent division in many implementations, the reference code included), and the Dart VM gives no constant-time guarantee (R-3). Post-quantum key agreement comes only as a verified native implementation behind the primitive backend; it is a wire change, made together with SnowChat (R-8).
+
+---
+
 ## Residual Risks & Caller Contracts
 
 These are the risks the library cannot, on its own, eliminate. Addressing them is the caller's responsibility until the items listed in [`Roadmap`](#roadmap) are completed.
@@ -199,6 +208,12 @@ try {
 **Mitigation.** Durable consumed records kept for the whole window; Sealed Sender with the certificate's identity key on every message.
 
 **Status.** Residual, documented.
+
+### R-8 — No post-quantum key agreement
+
+**Description.** X3DH and the Double Ratchet use X25519 only. Traffic recorded today could be decrypted by a future quantum adversary (harvest now, decrypt later).
+
+**Status.** Known gap. Planned under the Cryptographic Implementation Policy. Whether the pure-Dart default backend can take part in post-quantum sessions is decided at that time.
 
 ### A-2 — `SignalProtocolService` imports `dart:io`; Flutter Web builds fail
 
