@@ -7,7 +7,8 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-11-23
-/// @lastUpdated 2026-12-09 (decryptMessage takes certifiedIdentityKey — null here: these flows model a
+/// @lastUpdated 2026-12-10 (0.6.0: no directory lookup argument — the receive path has none).
+///              Earlier 2026-12-09 (decryptMessage takes certifiedIdentityKey — null here: these flows model a
 ///              transport that authenticates no identity key). Earlier 2026-11-23
 ///
 /// @functions
@@ -103,19 +104,6 @@ void main() {
           ciphertext: enc['ciphertext'] as Uint8List,
           messageType: 2,
           envelopeDeviceId: _devA,
-          identityDirectoryLookup: () async => RemoteIdentityDirectory(
-            accountPublicKey: alice.accountPub,
-            devices: [
-              RemoteDeviceIdentity(
-                deviceId: _devA,
-                identityKey: alice.identityKey,
-                ed25519: alice.ed25519,
-                binding: null,
-                bindingUnparseable: false,
-                index: 0,
-              ),
-            ],
-          ),
         ),
         throwsA(_rejectedWith(IdentityBindingFailure.bindingRequired)),
       );
@@ -135,8 +123,6 @@ void main() {
         ciphertext: enc['ciphertext'] as Uint8List,
         messageType: 2,
         envelopeDeviceId: _devA,
-        identityDirectoryLookup: () async =>
-            throw StateError('bound sender must not need a lookup'),
       );
       expect(utf8.decode(pt), 'with proof');
       expect((await bob.store.get(alice.peerId))!.bound, isTrue);

@@ -5,7 +5,8 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-04-07
-/// @lastUpdated 2026-11-23 (ed25519_strict and sealed_plaintext exports; identity_pin_store and
+/// @lastUpdated 2026-12-10 (0.6.0: hkdf exported without the test hook hkdfDebugOnWipe, sealed_sender without
+///              sealWithForTesting — both reachable from the package's own tests through src/). Earlier 2026-11-23 (ed25519_strict and sealed_plaintext exports; identity_pin_store and
 ///              identity_key_changed_exception removed with the legacy TOFU model;
 ///              message_send_log and sender_key_tracker removed with the v1 group machinery). Earlier 2026-11-10 (Identity Binding v1 exports: binding, admission, verified identity store, Safety Number)
 
@@ -25,7 +26,7 @@ library dart_signal_protocol;
 export 'src/double_ratchet.dart';
 export 'src/ed25519_strict.dart';
 export 'src/file_encryptor.dart';
-export 'src/hkdf.dart';
+export 'src/hkdf.dart' hide hkdfDebugOnWipe;
 export 'src/identity_admission.dart';
 export 'src/identity_binding.dart';
 export 'src/identity_binding_exception.dart';
@@ -33,7 +34,7 @@ export 'src/logger.dart' show setSignalProtocolLogger;
 export 'src/prekey_bundle.dart';
 export 'src/safety_number.dart';
 export 'src/sealed_plaintext.dart';
-export 'src/sealed_sender.dart';
+export 'src/sealed_sender.dart' hide sealWithForTesting;
 export 'src/sender_certificate.dart';
 export 'src/sender_key.dart';
 export 'src/signal_protocol_service.dart';

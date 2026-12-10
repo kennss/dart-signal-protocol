@@ -6,12 +6,14 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-11-10
-/// @lastUpdated 2026-12-09 (TestParty.create() takes a clock for the service's timers)
+/// @lastUpdated 2026-12-10 (TestParty.create() takes the Sealed Sender windows and the opened-journal
+///              limits). Earlier 2026-12-09 (TestParty.create() takes a clock for the service's timers)
 ///              Earlier 2026-11-23 (testSenderCertificate(): a server-signed certificate for a party).
 ///              Earlier 2026-11-10
 ///
 /// @functions
-///  - TestParty.create(): account key + Signal identity + store for one user
+///  - TestParty.create(): account key + Signal identity + store for one user (keeps the generated identity
+///    private key for restore tests)
 ///  - TestParty.bindingFor(): sign an Identity Binding v1 with the account key
 ///  - TestParty.bundle(): a decoded prekey bundle as createSession expects it
 ///  - TestParty.localBinding(): LocalIdentityBinding for type-2 embedding
@@ -47,6 +49,11 @@ class TestParty {
   final List<Map<String, dynamic>> oneTimePreKeys;
   final Map<String, dynamic> preKeyBundle;
 
+  /// The X25519 identity private key as generated — for tests that restore
+  /// the identity into another service (the service itself never hands it
+  /// out).
+  final Uint8List identityPrivateKey;
+
   TestParty._({
     required this.accountSeed,
     required this.accountKey,
@@ -57,6 +64,7 @@ class TestParty {
     required this.store,
     required this.oneTimePreKeys,
     required this.preKeyBundle,
+    required this.identityPrivateKey,
   });
 
   /// [seedByte] makes the ACCOUNT deterministic per party; the Signal
@@ -66,14 +74,21 @@ class TestParty {
     required String deviceId,
     int opkCount = 3,
     DateTime Function()? clock,
+    SealedTimeWindows sealedWindows = const SealedTimeWindows(),
+    OpenedJournalLimits openedJournal = const OpenedJournalLimits(),
   }) async {
     final seed = Uint8List.fromList(List.filled(32, seedByte));
     final accountKey = ed.SigningKey(seed: seed);
     final accountPub = Uint8List.fromList(accountKey.verifyKey.toList());
     final peerId = const SnowChatIdScheme().deriveId(accountPub);
     final store = InMemoryVerifiedIdentityStore();
-    final signal = SignalProtocolService(identityStore: store, clock: clock);
-    await signal.generateIdentityKeyPair();
+    final signal = SignalProtocolService(
+      identityStore: store,
+      clock: clock,
+      sealedWindows: sealedWindows,
+      openedJournal: openedJournal,
+    );
+    final identity = await signal.generateIdentityKeyPair();
     await signal.generateSignedPreKey(1);
     final opks = await signal.generateOneTimePreKeys(1, opkCount);
     final bundle = await signal.getPreKeyBundle();
@@ -87,6 +102,7 @@ class TestParty {
       store: store,
       oneTimePreKeys: opks,
       preKeyBundle: bundle,
+      identityPrivateKey: identity['privateKey'] as Uint8List,
     );
   }
 

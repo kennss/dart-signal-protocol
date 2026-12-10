@@ -12,7 +12,8 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-11-23
-/// @lastUpdated 2026-12-09 (decryptMessage takes certifiedIdentityKey — null here: these flows model a
+/// @lastUpdated 2026-12-10 (0.6.0: envelope v3 — seal(sender:) with the sender's sealing identity, a consumed
+///              store per service; sizes +24 bytes, the equalities unchanged). Earlier 2026-12-09 (decryptMessage takes certifiedIdentityKey — null here: these flows model a
 ///              transport that authenticates no identity key). Earlier 2026-11-23
 ///
 /// @functions
@@ -48,7 +49,8 @@ class _Pair {
 
   _Pair(this.alice, this.bob, this.server)
       : sealer = SealedSenderService(
-            trustedServerKeys: [Uint8List.fromList(server.verifyKey)]);
+            trustedServerKeys: [Uint8List.fromList(server.verifyKey)],
+            consumedStore: InMemoryConsumedEnvelopeStore());
 
   static Future<_Pair> make() async {
     final alice = await TestParty.create(seedByte: 1, deviceId: _devA);
@@ -100,6 +102,7 @@ class _Pair {
         recipientId: bob.peerId, deviceId: _devB, plaintext: plaintext);
     final envelope = sealer.seal(
       recipientIdentityPubKey: bob.identityKey,
+      sender: alice.signal.sealingIdentity!,
       drCiphertext: enc['ciphertext'] as Uint8List,
       certificate: testSenderCertificate(server, alice),
       messageContext: sealedType1to1,

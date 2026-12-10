@@ -5,15 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.0] - 2026-12-09
+## [0.6.0] - 2026-12-10
 
-Fourth backport from the reference SnowChat deployment: what the app's copy
-of the crypto code gained between 2026-11-23 and 2026-12-09 — the fixes of
-its 2026-11-30 security review (SnowChat `3f53704`, `3d744a8`) and the
-Sealed Sender replay-cache change of 2026-12-09.
+Fourth backport from the reference SnowChat deployment: what the app's copy of
+the crypto code gained between 2026-11-23 (0.4.x) and SnowChat `61d016d` — the
+fixes of its 2026-11-30 security review (`3f53704`, `3d744a8`), the
+replay-cache change of 2026-12-09 (`46dcacd`) — Sealed Sender v3, copy detection in the Double Ratchet, the
+consumed-record and opened-journal contracts, the one-time-prekey spend
+order, the F-14 per-base-key digests (`f3d2573`) — plus the library-side
+fixes of findings F-08 to F-11 and F-20 of the SnowChat 2026-12-10 security
+report, and the hand-rolled SHA-256 / HMAC replaced by `package:crypto`.
 
-**The wire format is unchanged: 0.5.0 interoperates with 0.4.x peers. The
-API is breaking — see "Migration from 0.4.x" below.**
+**This release is wire- and API-breaking: 0.6.0 and 0.4.x peers do not
+interoperate on Sealed Sender. Upgrade all peers together; read "Migration
+from 0.4.x" below.** X3DH, the Double Ratchet message, the prekey message,
+Sender Key v4, Identity Binding v1 and file encryption are unchanged. The
+Sealed Sender v3 envelope is byte-identical to SnowChat's: the shared golden
+vectors (`test/fixtures/sealed_sender_v3.json`, the app's file copied
+unchanged) are opened and reproduced by the library.
 
 ### Security
 
@@ -21,8 +30,8 @@ API is breaking — see "Migration from 0.4.x" below.**
   from an incoming prekey message now records the sender's base key (its
   X3DH ephemeral, `DoubleRatchetSession.remoteBaseKey`). A later prekey
   message with the same base key is opened by that state only — whether it
-  is active, archived, or retained by the service for 48 h from its
-  creation through LRU eviction, the archive cap and the archive TTL — and
+  is active, archived, or retained by the service (16 days by default, see
+  F-09 below) through LRU eviction, the archive cap and the archive TTL — and
   one it cannot open throws the new `DuplicatePreKeyMessageException`.
   Before, a replayed first message without a one-time prekey (the X3DH is
   then reproducible from the signed prekey alone) derived a fresh session
@@ -60,38 +69,196 @@ API is breaking — see "Migration from 0.4.x" below.**
   every old signed-prekey private key stayed in the store, and a recorded
   first message without a one-time prekey plus a later device extraction
   would open. The timers persist in the session store.
-- **Sealed Sender: an envelope is consumed only once its inner ciphertext
-  decrypted.** `unseal()` recorded the envelope in the replay cache at
-  once, so an inner decrypt that failed for a passing reason (a session
-  store not loaded yet) made every retry "Sealed message rejected" and the
-  message was lost. `unseal()` now only checks; the caller calls
-  `markConsumed(unsealed)` after the inner decrypt succeeded.
-  `UnsealedMessage` carries the envelope's `ekSeal`.
+- **Sealed Sender v3 — only the holder of the certificate's identity key can
+  seal in its name.** v1 encrypted to the recipient with an ephemeral key
+  only, so anyone holding a valid certificate of another account (a
+  certificate is not secret) could make an envelope in that account's name.
+  v3 adds a static layer: `0x03 || E_pub || C_static || C_content`, where
+  `C_static` carries the sender's identity key under the ephemeral layer and
+  `C_content` is keyed by `DH(IK_S, IK_R)`; unseal checks that the
+  certificate's identity key is the one the static layer proved. Nonces are
+  derived (HKDF), never read from the wire. Envelope v1 (0x01) is refused.
+  Every failure is one `StateError('Sealed message rejected')` with no side
+  effect; DH outputs, OKMs, layer keys and the ephemeral private key are wiped.
+- **Contexts are checked.** A call context (`sealedTypeCall` = 0x03) joins
+  1:1 and group, and `unseal(expectedContext:)` refuses an envelope sealed
+  for another context — no cross-path injection between 1:1, group and call.
+- **Windows per context** (`SealedTimeWindows`): 1:1 and group = 7-day
+  offline retention + 1-day skew = 8 days, calls = 5 minutes, caller contexts
+  0x10..0xFF configurable; timestamps outside (0, 2^53) are refused (a value
+  near 2^63 overflowed the window arithmetic).
+- **Certificate expiry at the receive time, bounded (F-20).** `unseal(
+  receivedAtMs:)` judges the expiry when the server took the envelope in, so
+  a queued message that outlived its sender's certificate still opens — at a
+  time clamped to [envelope timestamp - skew, now]: a rewritten receive time
+  buys at most the skew, and one in the future counts as now.
+- **The replay record is the caller's, and it is never silently lost
+  (F-08).** The in-memory replay cache is gone. `SealedSenderService` takes a
+  required `ConsumedEnvelopeStore`; `isConsumed(envelope)` is checked before
+  unseal and `markConsumed(unsealed)` records only outcomes that are final
+  and attributed. `markConsumed` returns the store's future and fails when
+  the record was not written — the caller must not acknowledge then.
+  `InMemoryConsumedEnvelopeStore` (512 per sender) is offered and documented
+  as losing its records on restart.
+- **The sealing identity stays inside.** `SealingIdentity` (public key + DH)
+  replaces handing out the identity private key;
+  `SignalProtocolService.identityPrivateKey` is removed. `seal` refuses an
+  identity that is not the certificate's (`SealingIdentityMismatch`), and
+  `SenderCertificate.isFor` lets the caller check before it encrypts.
+- **A copy of a message is a copy, not a failure.** The Double Ratchet throws
+  `DuplicateMessageException` for a message of the current chain below its
+  counter or of one of the peer's last 5 ratchet keys with no skipped key
+  left — before any state moves, never ratcheting with an old key — and the
+  service's trial loops (active, archived, base-key) stop on it instead of
+  turning it into "no session could decrypt", which callers answered with a
+  session reset. A message whose skipped key was pushed out by the 500-key
+  limit is remembered and fails as `MessageKeyEvictedException` (lost), not
+  as a copy.
+- **Copies of prekey messages are told apart (F-14).** Each retained base key
+  remembers up to 256 digests of the prekey messages seen under it;
+  `DuplicatePreKeyMessageException.alreadySeen` is true for a plain copy and
+  false for a real message its state cannot open — reported once.
+- **Base keys outlive the Sealed Sender window (F-09).** The base-key
+  retention was 48 h while the window became 8 days, so a replayed first
+  message could make a new session after 48 h. The retention is now derived
+  from the windows — default 16 days = 2 x the largest window — and a shorter
+  explicit `baseKeyRetention` is refused.
+- **One-time prekeys are spent only by a message that decrypts.** The
+  session derived from a prekey message is kept, and its one-time prekey
+  removed, only after the first message decrypted (libsignal's order); a junk
+  prekey message no longer burns the key. Base-key check, prekey read,
+  decrypt, prekey spend and base-key record run in one synchronous step after
+  the last await, so two first messages of one base key never make two
+  sessions.
+- **No directory lookup on receive.** A prekey message without an embedded
+  binding is refused at once (`downgrade` when latched, else
+  `bindingRequired`): asking an identity directory about the sender told its
+  server whether this device knows the account.
+- **The opened journal (F-11 limits).** `decryptMessage(keepOpenedAs:)` keeps
+  the plaintext in the same synchronous step as the ratchet state that
+  produced it, saved with the session store, so a copy that arrives after a
+  crash between "decrypted" and "stored" finds it (`openedFor`) instead of
+  being dropped. Bounded by `OpenedJournalLimits`: 2,000 entries, 4 MiB,
+  lifetime = the largest window (8 days); `forgetOpened` drops an entry,
+  also from the next saved store (F-10, F-11).
+- **Failure attribution.** `SignalProtocolService.attributeFailure` says
+  whether a failure may be put on the certificate's account: only when this
+  device's bound record of it has that identity key. No network.
+- **No home-made primitives.** SHA-256 and HMAC-SHA256 come from
+  `package:crypto` (dart-lang); HKDF (RFC 5869) stays here over it and wipes
+  the buffers it owns (PRK, every T(i) and its input, the expanded block);
+  `hkdfExpand` returns a copy, not a view that kept the tail of the last
+  block, and refuses a length outside 1..8160. The RFC 4231 (1-7), RFC 5869
+  (1-3) and NIST SHA-256 vectors are tests; the old and new implementations
+  were checked to agree on 1,000 random inputs before the swap.
+- **Malformed input is typed.** A Double Ratchet or prekey message that does
+  not parse (not UTF-8 JSON, a missing or mistyped field, bad hex, a wrong key
+  length, a counter outside 0..2^32-1, an invalid X3DH key) is a
+  `MalformedMessageException` — never a `TypeError`, `RangeError` or
+  `FormatException`; a prekey message that a new session cannot open is a
+  `SignalProtocolException`.
+
+### Breaking
+
+- Sealed Sender envelope v3 (wire): v1 refused, +24 bytes per envelope.
+- `decryptMessage(certifiedIdentityKey:)` is required (nullable).
+- `isStoreEncrypted` / `markStoreEncrypted` removed; a store must be
+  encrypted to load.
+- `SealedSenderService({trustedServerKeys, required consumedStore, windows,
+  clock})`; `seal(sender:)`; `unseal(receiver:, expectedContext:,
+  receivedAtMs:)`; `isConsumed` / `markConsumed` are async and go through the
+  store; `UnsealedMessage` gains `recordKey` (SHA-256 of E_pub).
+- `SignalProtocolService.identityPrivateKey` removed — use `sealingIdentity`.
+- `decryptMessage(identityDirectoryLookup:)` removed; `keepOpenedAs` added.
+- `DuplicatePreKeyMessageException({required alreadySeen})`.
+- `SenderCertificate.verify(keys, atMs:)`.
+- New exceptions: `DuplicateMessageException`, `MessageKeyEvictedException`,
+  `SealingIdentityMismatch`, `MalformedMessageException`.
+- `EncryptedMessage.fromJson` validates every field (`FormatException`).
+- `hkdfExpand` throws `ArgumentError` for a length outside 1..255*32.
+- `resolveSealedMessageType`: a prekey header whose identity is not the
+  certificate's is a `SignalProtocolException` with code
+  `IDENTITY_NOT_CERTIFIED` (was `StateError`).
+- A transient identity-store failure (admission, `attributeFailure`) carries
+  `code: identityStoreTransientCode`.
+- Dependencies: `crypto ^3.0.7`; SDK `>=3.4.0 <4.0.0`.
 
 ### Added
 
 - `SignalProtocolService(clock:)` — the time source of the archive TTL, the
-  base-key retention and the signed-prekey timers (tests move it).
-- `SignalProtocolService.archiveAllSessions()`.
+  base-key retention and the signed-prekey timers (tests move it);
+  `archiveAllSessions()`; `markSignedPreKeyAccepted`, `retireSignedPreKeys`,
+  `lastSignedPreKeyAcceptedAt`.
+- `SealedTimeWindows`, `ConsumedEnvelopeStore`,
+  `InMemoryConsumedEnvelopeStore`, `SealingIdentity`,
+  `KeyPairSealingIdentity`, `SealedSenderService.recordKeyOf`,
+  `SenderCertificate.isFor`, `OpenedJournalLimits`,
+  `identityStoreTransientCode`, `KeyPairSealingIdentity.dispose`,
+  `SealedTimeWindows.frozen` / `maxAllowedWindow`.
+- `SignalProtocolService(sealedWindows:, baseKeyRetention:, openedJournal:)`,
+  `sealingIdentity`, `openedFor`, `forgetOpened`, `attributeFailure`,
+  `hasOneTimePreKey`, `baseKeyRetention`, `openedJournalLifetime`.
+- `DoubleRatchetSession.previousRemoteRatchetKeys` and
+  `evictedSkippedKeys`, persisted. A session store written by 0.4.x loads
+  (the new fields start empty); downgrade is not supported.
+
+- **Found in the review of this port and fixed before release:** a consumed
+  record expired at exactly the moment unseal still accepted the envelope
+  (timestamp + window) — it now lasts one millisecond longer; a window
+  longer than a year could overflow the retention arithmetic and switch off
+  the F-09 check — windows are capped at a year, and both services keep a
+  frozen copy of the windows they were given; `saveSessionStore` cleared
+  "needs saving" even when the write failed; journal plaintexts were not
+  zeroed by `clearAllSessions` / a reload.
+
+### Not in this release
+
+- **F-29, identity keys in the Double Ratchet associated data.** Kept out so
+  0.6.0 stays byte-identical to SnowChat's v3 and the shared vectors prove
+  interop; planned as one coordinated "DR message v2" with the app in 0.7.0
+  (SECURITY.md, R-2).
 
 ### Migration from 0.4.x
 
-1. Pass `certifiedIdentityKey:` to every `decryptMessage` call —
-   `unsealed.senderIdentityKey` for a Sealed Sender message, `null` for a
-   transport that authenticates no identity key.
-2. Call `SealedSenderService.markConsumed(unsealed)` after the inner decrypt
-   succeeded. Without it the Sealed Sender replay cache stays empty (the
-   layers below still refuse replays: the ratchet, the base-key check and
-   Sender Key v4's one read per key).
-3. Treat `DuplicatePreKeyMessageException` as "drop": no new session, no
-   session reset, no receipt.
-4. After every accepted signed-prekey upload call
-   `markSignedPreKeyAccepted(keyId, now)`, then `retireSignedPreKeys(now)`
-   and save the store; rotate the signed prekey when
-   `lastSignedPreKeyAcceptedAt` is older than your period (SnowChat: 7 days).
-5. Remove `isStoreEncrypted` / `markStoreEncrypted`. A store must be
-   encrypted to load: install the store key before `loadSessionStore`; a
-   plaintext store from before 0.2.0 is no longer read.
+1. Upgrade all peers together (Sealed Sender v3). Envelopes still queued in
+   v1 are lost.
+2. Provide a `ConsumedEnvelopeStore` — durable for 1:1 and group messages —
+   and follow the receive order (README "Receiving a sealed message"):
+   `isConsumed` -> `unseal` -> `decryptMessage(keepOpenedAs: recordKey)` ->
+   commit -> `forgetOpened` -> `await markConsumed` -> acknowledge. Do not
+   acknowledge when `markConsumed` failed.
+3. Replace `identityPrivateKey` with `sealingIdentity` in `seal` /
+   `unseal`.
+4. Pass `expectedContext` on every unseal, and `receivedAtMs` (the server's
+   receive time) for queued deliveries.
+5. Before encrypting, obtain a certificate for exactly
+   `sealingIdentity.publicKey` (`certificate.isFor(...)`); otherwise `seal`
+   throws `SealingIdentityMismatch` after the ratchet step was spent.
+6. Handle `DuplicateMessageException` and
+   `DuplicatePreKeyMessageException(alreadySeen: true)` as silent copies (use
+   `openedFor` when it returns a plaintext); `alreadySeen: false` and
+   `MessageKeyEvictedException` as a lost message (shown once, and only when
+   `attributeFailure` is true). Never reset a session on any of them.
+7. Call `attributeFailure` before doing anything in the sender's name after a
+   failed decrypt; record the envelope consumed only when it is true.
+8. Remove `identityDirectoryLookup` arguments: a binding-less prekey message
+   is refused.
+9. If you keep opened plaintexts, call `forgetOpened` on every terminal
+   branch (stored, refused after decrypt, unparseable payload) before
+   `markConsumed`, and make effects replayed from `openedFor` idempotent.
+10. Give the same `SealedTimeWindows` to `SealedSenderService` and
+    `SignalProtocolService`; a custom `baseKeyRetention` must be at least
+    twice their largest window.
+11. Pass `certifiedIdentityKey:` to every `decryptMessage` call —
+    `unsealed.senderIdentityKey` for a Sealed Sender message, `null` for a
+    transport that authenticates no identity key.
+12. After every accepted signed-prekey upload call
+    `markSignedPreKeyAccepted(keyId, now)`, then `retireSignedPreKeys(now)`
+    and save the store; rotate the signed prekey when
+    `lastSignedPreKeyAcceptedAt` is older than your period (SnowChat: 7 days).
+13. Remove `isStoreEncrypted` / `markStoreEncrypted`. A store must be
+    encrypted to load: install the store key before `loadSessionStore`; a
+    plaintext store from before 0.2.0 is no longer read.
 
 ## [0.4.1] - 2026-11-23
 

@@ -9,7 +9,8 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-11-23
-/// @lastUpdated 2026-11-23
+/// @lastUpdated 2026-12-10 (0.6.0: envelope v3 — seal(sender:), unseal(receiver:, expectedContext:), a consumed
+///              store per service). Earlier 2026-11-23
 ///
 /// @functions
 ///  - main(): the cases above
@@ -46,19 +47,22 @@ void main() {
     payload = Uint8List.fromList(List.generate(64, (_) => random.nextInt(256)));
   });
 
-  Uint8List sealBy(ed.SigningKey server) =>
-      SealedSenderService(trustedServerKeys: [pub(server)]).seal(
+  SealedSenderService serviceWith(List<Uint8List> keys) => SealedSenderService(
+      trustedServerKeys: keys, consumedStore: InMemoryConsumedEnvelopeStore());
+
+  Uint8List sealBy(ed.SigningKey server) => serviceWith([pub(server)]).seal(
         recipientIdentityPubKey: recipient.publicKey,
+        sender: sender.signal.sealingIdentity!,
         drCiphertext: payload,
         certificate: testSenderCertificate(server, sender),
         messageContext: sealedType1to1,
       );
 
   UnsealedMessage openWith(List<ed.SigningKey> trusted, Uint8List envelope) =>
-      SealedSenderService(trustedServerKeys: trusted.map(pub).toList()).unseal(
-        myIdentityPrivateKey: recipient.privateKey,
-        myIdentityPublicKey: recipient.publicKey,
+      serviceWith(trusted.map(pub).toList()).unseal(
+        receiver: KeyPairSealingIdentity(recipient),
         sealedEnvelope: envelope,
+        expectedContext: sealedType1to1,
       );
 
   test('a certificate signed by a key outside the list does not open', () {
@@ -75,16 +79,14 @@ void main() {
   });
 
   test('a service with no trusted key cannot be built', () {
-    expect(() => SealedSenderService(trustedServerKeys: const []),
-        throwsArgumentError);
+    expect(() => serviceWith(const []), throwsArgumentError);
   });
 
   test('a service with a key that is not a strict Ed25519 key cannot be built',
       () {
     final smallOrder = Uint8List(32)..[0] = 1; // the identity point
     for (final bad in [Uint8List(31), Uint8List(33), smallOrder]) {
-      expect(() => SealedSenderService(trustedServerKeys: [pub(current), bad]),
-          throwsArgumentError);
+      expect(() => serviceWith([pub(current), bad]), throwsArgumentError);
     }
   });
 
@@ -92,20 +94,20 @@ void main() {
       'the trusted list is copied: changing the caller list or key bytes '
       'afterwards changes nothing', () {
     final keys = [pub(current)];
-    final service = SealedSenderService(trustedServerKeys: keys);
+    final service = serviceWith(keys);
     keys[0][0] ^= 0xff;
     keys.add(pub(rogue));
     final opened = service.unseal(
-      myIdentityPrivateKey: recipient.privateKey,
-      myIdentityPublicKey: recipient.publicKey,
+      receiver: KeyPairSealingIdentity(recipient),
       sealedEnvelope: sealBy(current),
+      expectedContext: sealedType1to1,
     );
     expect(opened.senderSnowchatId, sender.peerId);
     expect(
         () => service.unseal(
-              myIdentityPrivateKey: recipient.privateKey,
-              myIdentityPublicKey: recipient.publicKey,
+              receiver: KeyPairSealingIdentity(recipient),
               sealedEnvelope: sealBy(rogue),
+              expectedContext: sealedType1to1,
             ),
         throwsStateError);
     expect(() => service.trustedServerKeys.add(pub(rogue)),

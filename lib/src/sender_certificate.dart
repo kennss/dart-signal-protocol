@@ -3,7 +3,10 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-04-11
-/// @lastUpdated 2026-11-23 (toString() names no account or device — SnowChat logRef; verify() takes the trusted key list pinned in the caller's build and
+/// @lastUpdated 2026-12-10 (0.6.0, backport SnowChat 61d016d: verify(atMs:) judges the expiry at a given time —
+///              SealedSenderService passes the server's receive time, clamped (F-20); isFor() — the constant-time
+///              check of the certificate's identity key a sender runs before encrypting).
+///              Earlier 2026-11-23 (toString() names no account or device — SnowChat logRef; verify() takes the trusted key list pinned in the caller's build and
 ///              accepts a signature of any of them — key rotation, SnowChat SC-06; strict Ed25519 —
 ///              a malleated server signature or a small-order server key is refused; English-only
 ///              comments; library directive).
@@ -13,7 +16,9 @@
 ///  - SenderCertificate: Sender certificate data class (fixed 177 bytes)
 ///  - SenderCertificate.toBytes(): Serialize the certificate to 177 bytes
 ///  - SenderCertificate.fromBytes(): Deserialize a certificate from 177 bytes
-///  - SenderCertificate.verify(trustedServerKeys): strict Ed25519 signature (any trusted key) + expiry check
+///  - SenderCertificate.verify(trustedServerKeys, atMs?): strict Ed25519 signature (any trusted key) + expiry at
+///    [atMs] (default now)
+///  - SenderCertificate.isFor(identityPublicKey): whether the certificate names exactly that identity key
 ///  - SenderCertificate.isExpired: Whether the certificate has expired
 library;
 
@@ -21,6 +26,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'ed25519_strict.dart';
+import 'identity_bytes.dart' show constantTimeEquals;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -223,12 +229,17 @@ class SenderCertificate {
   ///
   /// Checks in order (all must pass):
   /// 1. Version == 0x01
-  /// 2. Not expired
+  /// 2. Not expired at [atMs] (milliseconds since the epoch; default now)
   /// 3. Ed25519 signature over bytes [0..112] is valid under ONE of the keys
   ///    (strict: S < L, the key is canonical and not of small order)
   ///
+  /// [SealedSenderService.unseal] passes the time the server took the
+  /// envelope in, bounded to [envelope time - clock skew, now], so a message
+  /// that waited in the queue past the certificate's expiry is still its
+  /// sender's, and a rewritten receive time buys at most the skew.
+  ///
   /// Throws [StateError] on any verification failure with a descriptive message.
-  void verify(List<Uint8List> trustedServerKeys) {
+  void verify(List<Uint8List> trustedServerKeys, {int? atMs}) {
     // 1. Version check
     if (version != _certVersion) {
       throw StateError(
@@ -237,8 +248,8 @@ class SenderCertificate {
       );
     }
 
-    // 2. Expiry check
-    if (isExpired) {
+    // 2. Expiry check, at [atMs] when given.
+    if ((atMs ?? DateTime.now().millisecondsSinceEpoch) >= expiryMs) {
       throw StateError(
         'SenderCertificate expired at '
         '${DateTime.fromMillisecondsSinceEpoch(expiryMs).toIso8601String()}',
@@ -261,6 +272,13 @@ class SenderCertificate {
       '(no trusted key signed it)',
     );
   }
+
+  /// Whether this certificate names exactly [identityPublicKey] (constant
+  /// time). A sender checks this before it encrypts: a message encrypted and
+  /// then refused by [SealedSenderService.seal] burns a ratchet step.
+  bool isFor(Uint8List identityPublicKey) =>
+      identityPublicKey.length == senderIdentityKey.length &&
+      constantTimeEquals(senderIdentityKey, identityPublicKey);
 
   /// No full sender id or device id: a certificate printed into a log or a
   /// crash report must not name the account (the point of Sealed Sender).

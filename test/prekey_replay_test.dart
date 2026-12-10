@@ -1,18 +1,23 @@
 /// @file        prekey_replay_test.dart
 /// @description Replays of prekey (type-2) messages: a session made from an incoming prekey message records
 ///              the sender's base key, and only that state may open a later prekey message with the same base
-///              key — active, archived or retained for 48 h — so a replayed first message (above all one without
-///              a one-time prekey) never makes a new session, and a replay never corrupts the live session
+///              key — active, archived or retained for 16 days (twice the 8-day Sealed Sender window) — so a
+///              replayed first message (above all one without a one-time prekey) never makes a new session, and a
+///              replay never corrupts the live session; DuplicatePreKeyMessageException.alreadySeen tells a plain
+///              copy from a message its state cannot open (reported once)
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-12-09
-/// @lastUpdated 2026-12-09
+/// @lastUpdated 2026-12-10 (0.6.0, backport SnowChat f3d2573 F-14 and the F-09 fix: alreadySeen — a copy of an
+///              opened message vs a message the state cannot open, reported once; the base-key retention is 16 days
+///              by default (2 x the largest Sealed Sender window), a replay at +47 h, +49 h and +15 days is still a
+///              duplicate). Earlier 2026-12-09
 ///
 /// @functions
 ///  - _peer(): A bound TestParty with its binding installed and a movable clock
 ///  - _connect() / _send() / _recv(): session set-up and thin encrypt / decrypt wrappers
 ///  - replay while the session is active, after the ratchet moved on, after LRU eviction, after the
-///    archive cap and TTL, after a restart, after deleteSession; past the retention
+///    archive cap and TTL, after a restart, after deleteSession; alreadySeen; the 16-day retention
 library;
 
 import 'dart:convert';
@@ -74,7 +79,25 @@ Future<String> _recv(TestParty to, TestParty from, Map<String, dynamic> enc,
   return utf8.decode(pt);
 }
 
-final _isDuplicate = throwsA(isA<DuplicatePreKeyMessageException>());
+final _isDuplicate = throwsA(isA<DuplicatePreKeyMessageException>()
+    .having((e) => e.alreadySeen, 'alreadySeen', isTrue));
+final _isLostOnce = throwsA(isA<DuplicatePreKeyMessageException>()
+    .having((e) => e.alreadySeen, 'alreadySeen', isFalse));
+
+/// [enc] with one bit of its Double Ratchet ciphertext flipped (the last hex
+/// character) — the same prekey message header, a body nobody can open.
+Map<String, dynamic> _tampered(Map<String, dynamic> enc) {
+  final wire = jsonDecode(utf8.decode(enc['ciphertext'] as Uint8List))
+      as Map<String, dynamic>;
+  final hex = wire['ciphertext'] as String;
+  final last = int.parse(hex.substring(hex.length - 1), radix: 16) ^ 0x1;
+  wire['ciphertext'] =
+      hex.substring(0, hex.length - 1) + last.toRadixString(16);
+  return {
+    ...enc,
+    'ciphertext': Uint8List.fromList(utf8.encode(jsonEncode(wire))),
+  };
+}
 
 void main() {
   setUp(() => _now = DateTime.utc(2026, 12, 1, 12));
@@ -208,18 +231,84 @@ void main() {
       expect(await bob.signal.hasSession(alice.peerId, _devA), isFalse);
     });
 
+    for (final age in const [
+      Duration(hours: 47),
+      Duration(hours: 49),
+      Duration(days: 15),
+    ]) {
+      test('a replay ${age.inHours} h later is still a duplicate (16-day retention)',
+          () async {
+        final (alice, bob) = await _aliceBob();
+        await _connect(alice, bob);
+        final m1 = await _send(alice, bob, 'first');
+        expect(await _recv(bob, alice, m1), 'first');
+        await bob.signal.deleteSession(alice.peerId, _devA);
+
+        _now = _now.add(age);
+        await expectLater(_recv(bob, alice, m1), _isDuplicate);
+      });
+    }
+
     test(
-        'past the 48 h retention a replay is no longer recognised — the '
-        "transport's freshness window must be shorter (Sealed Sender: 24 h)",
-        () async {
+        'past the 16-day retention a replay is no longer recognised — the '
+        "transport's freshness window must be at most half of it (Sealed "
+        'Sender: 8 days)', () async {
       final (alice, bob) = await _aliceBob();
       await _connect(alice, bob);
       final m1 = await _send(alice, bob, 'first');
       expect(await _recv(bob, alice, m1), 'first');
       await bob.signal.deleteSession(alice.peerId, _devA);
 
-      _now = _now.add(const Duration(hours: 49));
+      _now = _now.add(const Duration(days: 17));
       expect(await _recv(bob, alice, m1), 'first');
+    });
+  });
+
+  group('alreadySeen (F-14)', () {
+    test('a copy of an opened message is a plain duplicate', () async {
+      final (alice, bob) = await _aliceBob();
+      await _connect(alice, bob);
+      final m1 = await _send(alice, bob, 'hello');
+      expect(await _recv(bob, alice, m1), 'hello');
+      await expectLater(_recv(bob, alice, m1), _isDuplicate);
+    });
+
+    test(
+        'a message under a known base key that its state cannot open is '
+        'reported once, then a plain duplicate; the live state is intact',
+        () async {
+      final (alice, bob) = await _aliceBob();
+      await _connect(alice, bob);
+      expect(await _recv(bob, alice, await _send(alice, bob, 'one')), 'one');
+      final second = await _send(alice, bob, 'two');
+      expect(second['messageType'], 2);
+      final tampered = _tampered(second);
+      await expectLater(_recv(bob, alice, tampered), _isLostOnce);
+      await expectLater(_recv(bob, alice, tampered), _isDuplicate,
+          reason: 'shown once: the second copy is a plain duplicate');
+      expect(await _recv(bob, alice, second), 'two',
+          reason: 'the live state was left intact');
+    });
+
+    test('the digests survive a restart', () async {
+      final dir = await Directory.systemTemp.createTemp('dsp_replay_');
+      addTearDown(() => dir.delete(recursive: true));
+      final key = Uint8List(32)..fillRange(0, 32, 9);
+      final path = '${dir.path}/s.bin';
+      final (alice, bob) = await _aliceBob();
+      bob.signal.setStoreEncryptionKey(key);
+      await _connect(alice, bob);
+      expect(await _recv(bob, alice, await _send(alice, bob, 'one')), 'one');
+      final tampered = _tampered(await _send(alice, bob, 'two'));
+      await expectLater(_recv(bob, alice, tampered), _isLostOnce);
+      expect(await bob.signal.saveSessionStore(path), isTrue);
+
+      final restarted =
+          SignalProtocolService(identityStore: bob.store, clock: () => _now)
+            ..setStoreEncryptionKey(key);
+      await restarted.loadSessionStore(path);
+      await expectLater(
+          _recv(bob, alice, tampered, via: restarted), _isDuplicate);
     });
   });
 }

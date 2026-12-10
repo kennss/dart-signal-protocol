@@ -3,8 +3,9 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-04-10
-/// @lastUpdated 2026-11-23 (verify() takes the trusted key list; toString() redaction;
-///              English-only comments; library directive). Earlier 2026-04-10
+/// @lastUpdated 2026-12-10 (0.6.0: verify(atMs:) judges the expiry at a given time; isFor() compares the
+///              certificate's identity key in constant time). Earlier 2026-11-23 (verify() takes the trusted key list;
+///              toString() redaction; English-only comments; library directive). Earlier 2026-04-10
 ///
 /// @functions
 ///  - Serialize -> deserialize round-trip (177 bytes)
@@ -14,6 +15,8 @@
 ///  - Truncated bytes -> rejection
 ///  - Field length validation (snowchatId != 36 bytes -> error)
 ///  - toString() names no account / device; trusted key list semantics
+///  - verify(atMs:): expiry judged at the given time (default now)
+///  - isFor(): whether the certificate names exactly a given identity key
 library;
 
 import 'dart:typed_data';
@@ -290,6 +293,46 @@ void main() {
       cert.verify([other, serverVerifyKeyBytes]);
       expect(() => cert.verify([other]), throwsStateError);
       expect(() => cert.verify(const []), throwsStateError);
+    });
+  });
+
+  group('SenderCertificate — expiry at a given time (verify atMs)', () {
+    const hour = 3600 * 1000;
+
+    test('expired now but valid at atMs: passes', () {
+      final expiry = DateTime.now().millisecondsSinceEpoch - hour;
+      final cert = _createTestCert(serverKey: serverSigningKey, expiryMs: expiry);
+      expect(() => cert.verify([serverVerifyKeyBytes]), throwsStateError);
+      cert.verify([serverVerifyKeyBytes], atMs: expiry - 1);
+    });
+
+    test('valid now but expired at atMs: fails', () {
+      final expiry = DateTime.now().millisecondsSinceEpoch + hour;
+      final cert = _createTestCert(serverKey: serverSigningKey, expiryMs: expiry);
+      cert.verify([serverVerifyKeyBytes]);
+      expect(() => cert.verify([serverVerifyKeyBytes], atMs: expiry),
+          throwsStateError);
+      expect(() => cert.verify([serverVerifyKeyBytes], atMs: expiry + hour),
+          throwsStateError);
+    });
+
+    test('atMs does not excuse a bad signature', () {
+      final expiry = DateTime.now().millisecondsSinceEpoch + hour;
+      final cert = _createTestCert(serverKey: serverSigningKey, expiryMs: expiry);
+      final other = Uint8List.fromList(ed.SigningKey.generate().verifyKey);
+      expect(() => cert.verify([other], atMs: expiry - hour), throwsStateError);
+    });
+  });
+
+  group('SenderCertificate — isFor', () {
+    test('true for exactly its identity key, false for any other', () {
+      final ik = Uint8List(32)..fillRange(0, 32, 0x5a);
+      final cert =
+          _createTestCert(serverKey: serverSigningKey, identityKey: ik);
+      expect(cert.isFor(Uint8List.fromList(ik)), isTrue);
+      expect(cert.isFor(Uint8List.fromList(ik)..[31] ^= 1), isFalse);
+      expect(cert.isFor(Uint8List(31)), isFalse);
+      expect(cert.isFor(Uint8List(0)), isFalse);
     });
   });
 }

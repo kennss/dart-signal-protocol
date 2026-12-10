@@ -3,7 +3,23 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-03-29
-/// @lastUpdated 2026-12-09 (backport SnowChat 3d744a8 / 3f53704 — the 2026-11-30 audit: decryptMessage() takes
+/// @lastUpdated 2026-12-10 (0.6.0, backport SnowChat f3d2573 / 61d016d: a copy of a message already opened is a
+///              DuplicateMessageException that the trial loops (active, archived, base-key) never swallow, and a
+///              message whose skipped key was pushed out a MessageKeyEvictedException; each retained base key
+///              remembers up to 256 digests of the prekey messages seen under it — DuplicatePreKeyMessageException
+///              (alreadySeen) tells a plain copy from a message its state cannot open, reported once; the one-time
+///              prekey is spent only once the first message decrypted, and base-key check -> prekey read ->
+///              decrypt -> prekey spend -> base-key record is one synchronous step; a prekey message without a
+///              binding is refused with no directory lookup (identityDirectoryLookup removed); the base-key
+///              retention is derived from the Sealed Sender windows (default 16 days = 2 x 8, a shorter one
+///              refused — F-09); malformed input is a MalformedMessageException, never an Error;
+///              hasOneTimePreKey(); the opened journal (keepOpenedAs, openedFor, forgetOpened) bounded by
+///              OpenedJournalLimits — 2,000 entries, 4 MiB, 8 days (F-11); attributeFailure(); sealingIdentity
+///              replaces identityPrivateKey — no getter hands the private key out; review fixes: a transient
+///              identity-store failure carries identityStoreTransientCode, resolveSealedMessageType's identity
+///              mismatch is a typed IDENTITY_NOT_CERTIFIED, journal plaintexts are wiped when cleared, the
+///              windows are kept as a frozen copy, archiveDecryptDirty survives a failed save).
+///              Earlier 2026-12-09 (backport SnowChat 3d744a8 / 3f53704 — the 2026-11-30 audit: decryptMessage() takes
 ///              certifiedIdentityKey (required, nullable): when the transport authenticates the sender's identity key
 ///              (the Sealed Sender certificate) only sessions established with it are tried and a prekey message
 ///              whose X3DH identity differs is refused; a session made from an incoming prekey message records the
@@ -29,6 +45,12 @@
 ///  - SignalProtocolService.generateIdentityKeyPair(): Generate X25519 identity keypair
 ///  - SignalProtocolService.generateSignedPreKey(): Generate a signed prekey
 ///  - SignalProtocolService.generateOneTimePreKeys(): Generate a batch of one-time prekeys (optional Isolate offload)
+///  - SignalProtocolService.hasOneTimePreKey(keyId): whether a one-time prekey is still held
+///  - SignalProtocolService.baseKeyRetention: how long the base key of an incoming prekey message is kept
+///  - SignalProtocolService.sealingIdentity: this device's identity for Sealed Sender (no getter hands out the private key)
+///  - SignalProtocolService.openedFor(key) / forgetOpened(key): the opened journal (decryptMessage(keepOpenedAs:))
+///  - SignalProtocolService.attributeFailure(senderId, certifiedIdentityKey): whether a failure is the sender's
+///  - OpenedJournalLimits: bounds of the opened journal (entries, bytes, lifetime)
 ///  - SignalProtocolService.getPreKeyBundle(): Get the server-upload PreKey bundle
 ///  - SignalProtocolService.signedPreKeyPublicKey(): Public key of a locally-held signed prekey (SPK self-heal reconcile)
 ///  - SignalProtocolService.hasAnySignedPreKey: Whether any signed prekey private key is held locally
@@ -48,7 +70,8 @@
 ///  - SignalProtocolService.setLocalIdentityBinding(): install our binding for type-2 embedding
 ///  - SignalProtocolService.enforceBoundSessions(): purge sessions not matching a bound peer IK
 ///  - SignalProtocolException: Signal Protocol exception class
-///  - DuplicatePreKeyMessageException: a prekey message whose base key already made a session and that session cannot open it
+///  - DuplicatePreKeyMessageException: a prekey message whose base key already made a session and that session cannot open it (alreadySeen: a plain copy)
+///  - MalformedMessageException: a Double Ratchet or prekey message that does not parse
 library;
 
 import 'dart:async';
@@ -69,6 +92,8 @@ import 'identity_binding_exception.dart';
 import 'identity_bytes.dart' show constantTimeEquals;
 import 'logger.dart';
 import 'prekey_bundle.dart';
+import 'sealed_sender.dart'
+    show SealedSenderService, SealedTimeWindows, SealingIdentity, UnsealedMessage;
 import 'verified_identity_store.dart';
 import 'x25519.dart';
 import 'x3dh.dart';
@@ -136,11 +161,16 @@ class SignalProtocolService {
   // ---------------------------------------------------------------------------
 
   /// How long the state made from an incoming prekey message is kept, from
-  /// its creation. Sealed Sender accepts an envelope whose timestamp is within
-  /// 24 h of now in either direction, so an envelope dated ahead passes for up
-  /// to 48 h after it first arrived. A transport with a wider freshness window
-  /// must refuse prekey messages older than this retention itself.
-  static const Duration _baseKeyRetention = Duration(hours: 48);
+  /// its creation: at least twice the largest Sealed Sender window (default
+  /// 2 x 8 days = 16 days). The state is made at receipt t0 with
+  /// |t0 - ts| <= W, and a replay of the same envelope (same ts) is accepted
+  /// by the window until ts + W <= t0 + 2W — so a replay always meets its base
+  /// key. A transport with no such window must refuse prekey messages older
+  /// than half this retention itself.
+  final Duration _baseKeyRetention;
+
+  /// The base-key retention in force (see the constructor).
+  Duration get baseKeyRetention => _baseKeyRetention;
 
   /// Per-peer cap on retained states (storage guard only). Past it the oldest
   /// keeps just its base-key hash until its retention ends — that base key's
@@ -162,13 +192,30 @@ class SignalProtocolService {
 
   static String _baseKeyHash(Uint8List baseKey) => _bytesToHex(sha256(baseKey));
 
-  /// Record the base key of a session just made from an incoming prekey message.
-  void _recordBaseKey(String sessionKey, DoubleRatchetSession session) {
+  /// Record the base key of a session just made from an incoming prekey
+  /// message, with the message it [opened] (a later copy of it is a plain
+  /// duplicate).
+  void _recordBaseKey(String sessionKey, DoubleRatchetSession session,
+      {required EncryptedMessage opened}) {
     final baseKey = session.remoteBaseKey;
     if (baseKey == null) return;
     final list = _retainedBaseKeys.putIfAbsent(sessionKey, () => []);
-    list.add(_RetainedBaseKey(hash: _baseKeyHash(baseKey), createdAt: _now()));
+    list.add(_RetainedBaseKey(hash: _baseKeyHash(baseKey), createdAt: _now())
+      ..remember(_messageDigest(opened)));
     _purgeExpiredBaseKeys();
+  }
+
+  /// What names one prekey message under its base key: the hex SHA-256 of its
+  /// ratchet key, counters (big-endian uint32) and ciphertext.
+  static String _messageDigest(EncryptedMessage m) {
+    final counters = ByteData(8)
+      ..setUint32(0, m.messageNumber)
+      ..setUint32(4, m.previousChainLength);
+    return _bytesToHex(sha256(Uint8List.fromList([
+      ...m.ratchetPublicKey,
+      ...counters.buffer.asUint8List(),
+      ...m.ciphertext,
+    ])));
   }
 
   /// A session is leaving the active list or the archive: inside its base
@@ -208,6 +255,13 @@ class SignalProtocolService {
   /// never a new session. Null when no state was ever made from this base
   /// key within the retention (the caller goes on as usual).
   ///
+  /// The exception says whether this exact message was seen under the base
+  /// key before (opened, or already reported) — a plain copy, dropped
+  /// silently (alreadySeen: true) — or not: a real message the state could not
+  /// open (out of order past the skipped-key window, a state kept only as its
+  /// hash), which the caller shows as lost (alreadySeen: false). Either way it
+  /// is remembered, so it is reported once.
+  ///
   /// Not "was this key used already": the Double Ratchet knows one receiving
   /// chain plus skipped keys, so a replay after the ratchet moved on looks
   /// like any other decrypt failure. And not "base keys seen" alone: the
@@ -227,6 +281,13 @@ class SignalProtocolService {
         .firstOrNull;
     if (entry == null) return null;
     bool same(Uint8List? k) => k != null && _baseKeyHash(k) == hash;
+    final digest = _messageDigest(encrypted);
+    if (entry.seen.contains(digest)) {
+      throw const DuplicatePreKeyMessageException(alreadySeen: true);
+    }
+    // From here the message is remembered whatever happens to it.
+    entry.remember(digest);
+    _archiveDecryptDirty = true;
 
     // Active: the state itself, with snapshot / restore on failure.
     final active = _sessions[sessionKey];
@@ -238,13 +299,22 @@ class SignalProtocolService {
         // that advanced a DH ratchet step before the AEAD check failed leaves
         // the live session as it was.
         final probe = [active[i]];
-        final result = _trialDecrypt(probe, encrypted, certifiedIdentityKey);
+        final _TrialDecryptResult? result;
+        try {
+          result = _trialDecrypt(probe, encrypted, certifiedIdentityKey);
+        } on DuplicateMessageException {
+          active[i] = probe.single;
+          throw const DuplicatePreKeyMessageException(alreadySeen: true);
+        } on MessageKeyEvictedException {
+          active[i] = probe.single;
+          throw const DuplicatePreKeyMessageException(alreadySeen: false);
+        }
         active[i] = probe.single;
         if (result != null) {
           _markMostRecentlyUsed(sessionKey, result.session);
           return result.plaintext;
         }
-        throw const DuplicatePreKeyMessageException();
+        throw const DuplicatePreKeyMessageException(alreadySeen: false);
       }
     }
     // Archived (a fresh copy is decrypted; the entry changes only on success).
@@ -255,7 +325,7 @@ class SignalProtocolService {
         if (hex is! String || _baseKeyHash(_hexToBytes(hex)) != hash) continue;
         final session = DoubleRatchetSession.fromJson(archived[i].sessionJson);
         if (!_sessionIsCertified(session, certifiedIdentityKey)) {
-          throw const DuplicatePreKeyMessageException();
+          throw const DuplicatePreKeyMessageException(alreadySeen: false);
         }
         try {
           final plaintext = session.decrypt(encrypted);
@@ -265,8 +335,10 @@ class SignalProtocolService {
           );
           _archiveDecryptDirty = true;
           return plaintext;
+        } on DuplicateMessageException {
+          throw const DuplicatePreKeyMessageException(alreadySeen: true);
         } catch (_) {
-          throw const DuplicatePreKeyMessageException();
+          throw const DuplicatePreKeyMessageException(alreadySeen: false);
         }
       }
     }
@@ -275,18 +347,20 @@ class SignalProtocolService {
     if (json != null) {
       final session = DoubleRatchetSession.fromJson(json);
       if (!_sessionIsCertified(session, certifiedIdentityKey)) {
-        throw const DuplicatePreKeyMessageException();
+        throw const DuplicatePreKeyMessageException(alreadySeen: false);
       }
       try {
         final plaintext = session.decrypt(encrypted);
         entry.sessionJson = session.toJson();
         _archiveDecryptDirty = true;
         return plaintext;
+      } on DuplicateMessageException {
+        throw const DuplicatePreKeyMessageException(alreadySeen: true);
       } catch (_) {
-        throw const DuplicatePreKeyMessageException();
+        throw const DuplicatePreKeyMessageException(alreadySeen: false);
       }
     }
-    throw const DuplicatePreKeyMessageException();
+    throw const DuplicatePreKeyMessageException(alreadySeen: false);
   }
 
   /// Archive all sessions for [recipientId]:[deviceId] instead of deleting.
@@ -377,7 +451,10 @@ class SignalProtocolService {
   /// Uses snapshot/restore to avoid corrupting archived session state on
   /// failed attempts. Returns the plaintext on success, null if no archived
   /// session could decrypt. With a [certifiedIdentityKey], only sessions
-  /// established with that identity are tried.
+  /// established with that identity are tried. A session that recognises the
+  /// message as its own copy ([DuplicateMessageException]) or as lost
+  /// ([MessageKeyEvictedException]) stops the search: no other session may
+  /// open it, and the exception reaches the caller.
   Uint8List? _tryDecryptFromArchive(
     String sessionKey,
     EncryptedMessage encrypted,
@@ -400,6 +477,10 @@ class SignalProtocolService {
         debugPrint('[SignalProtocolService] Decrypted using archived session '
             'for ${_maskSessionKey(sessionKey)} (archived ${_now().difference(entry.archivedAt).inSeconds}s ago)');
         return plaintext;
+      } on DuplicateMessageException {
+        rethrow;
+      } on MessageKeyEvictedException {
+        rethrow;
       } catch (_) {
         // This archived session couldn't decrypt — try next
         continue;
@@ -418,10 +499,14 @@ class SignalProtocolService {
   Uint8List? get identityPublicKey =>
       _identityKeyPair != null ? Uint8List.fromList(_identityKeyPair!.publicKey) : null;
 
-  /// X25519 identity private key (for Sealed Sender unseal).
-  /// SECURITY: Caller MUST NOT log or persist this value.
-  Uint8List? get identityPrivateKey =>
-      _identityKeyPair != null ? Uint8List.fromList(_identityKeyPair!.privateKey) : null;
+  /// This device's identity for Sealed Sender seal / unseal — its public key
+  /// and DH with it. No getter hands out the private key (it is returned once
+  /// by [generateIdentityKeyPair], for the caller's backup, and written to the
+  /// encrypted session store). Null before the identity exists.
+  SealingIdentity? get sealingIdentity {
+    final pair = _identityKeyPair;
+    return pair == null ? null : _ServiceSealingIdentity(pair);
+  }
 
   /// Remote identity keys learned during X3DH session establishment.
   /// Key: recipientId → their X25519 identity public key (32 bytes).
@@ -473,8 +558,9 @@ class SignalProtocolService {
     _sessions.clear();
     _archivedSessions.clear();
     _retainedBaseKeys.clear();
+    _clearOpenedJournal();
     // Do NOT clear _signedPreKeys and _oneTimePreKeys — they are needed
-    // by _receiveSession() to process incoming prekey messages.
+    // by _deriveReceivedSession() to process incoming prekey messages.
     debugPrint('[SignalProtocolService] All sessions cleared (prekeys kept)');
   }
 
@@ -483,7 +569,7 @@ class SignalProtocolService {
   // ---------------------------------------------------------------------------
 
   /// Append a new session to the peer's list, evicting oldest if over limit.
-  /// Used by both [createSession] (outgoing X3DH) and [_receiveSession]
+  /// Used by both [createSession] (outgoing X3DH) and [_adoptReceivedSession]
   /// (incoming prekey message).
   void _appendSession(String sessionKey, DoubleRatchetSession session) {
     final list = _sessions.putIfAbsent(sessionKey, () => []);
@@ -582,21 +668,21 @@ class SignalProtocolService {
       throw SignalProtocolException(
         'Identity store failure for ${_maskSessionKey('$peerId:$deviceId')} '
         '(transient): ${e.runtimeType}',
+        code: identityStoreTransientCode,
       );
     }
   }
 
-  /// Receive-side admission for a PreKey message. With [directoryLookup] ==
-  /// null this never leaves the process and returns null for a binding-less
-  /// sender that is not latched (resolved later, only if a new session is
-  /// needed — and then refused unless the directory holds a binding for the
-  /// header IK).
-  Future<AdmittedIdentity?> _admitForReceive({
+  /// Receive-side admission for a PreKey message: the embedded binding,
+  /// verified offline. A prekey message without one is refused at once
+  /// (downgrade when the sender is latched, else bindingRequired) — asking an
+  /// identity directory about the sender would tell its server whether this
+  /// device knows that account. Never leaves the process.
+  Future<AdmittedIdentity> _admitForReceive({
     required String peerId,
     required String sessionDeviceId,
     required String? envelopeDeviceId,
     required _PreKeyMessageData parsed,
-    required Future<RemoteIdentityDirectory?> Function()? directoryLookup,
   }) async {
     final store = _identityStore;
     final admission = IdentityAdmission(store);
@@ -627,53 +713,7 @@ class SignalProtocolService {
           signature: emb.signature,
         );
       }
-
-      // No embedded binding.
-      if (await store.latchedEpoch(peerId, fresh: true) != null) {
-        throw admission.reject(peerId, IdentityBindingFailure.downgrade);
-      }
-      final claimedDevice =
-          (envelopeDeviceId != null && envelopeDeviceId.isNotEmpty)
-              ? envelopeDeviceId
-              : sessionDeviceId;
-      if (directoryLookup == null) return null;
-
-      // Binding-less sender: consult the non-consuming directory. Only a
-      // server-held binding for the header IK admits it.
-      RemoteIdentityDirectory? dir;
-      try {
-        dir = await directoryLookup();
-      } catch (e) {
-        throw SignalProtocolException(
-          'Identity directory lookup failed for '
-          '${_maskSessionKey('$peerId:$claimedDevice')} (transient): '
-          '${e.runtimeType}',
-        );
-      }
-      final dev = dir?.deviceById(claimedDevice);
-      if (dev != null && (dev.binding != null || dev.bindingUnparseable)) {
-        // The server holds a binding for this device, yet the message carried
-        // none: it must at least use the bound IK, and the binding must verify.
-        final b = dev.binding;
-        final ed = dev.ed25519;
-        final acct = dir!.accountPublicKey;
-        if (b == null || ed == null || acct == null) {
-          throw admission.reject(peerId, IdentityBindingFailure.badFormat);
-        }
-        if (!constantTimeEquals(dev.identityKey, headerIk)) {
-          throw admission.reject(
-              peerId, IdentityBindingFailure.identityKeyMismatch);
-        }
-        return await admission.admitBound(
-          peerId: peerId,
-          deviceId: dev.deviceId,
-          identityKey: headerIk,
-          ed25519: ed,
-          accountPublicKey: acct,
-          epoch: b.epoch,
-          signature: b.signature,
-        );
-      }
+      // No embedded binding: refused — no directory lookup.
       throw await admission.refuseUnbound(peerId);
     } on SignalProtocolException {
       rethrow;
@@ -682,6 +722,7 @@ class SignalProtocolService {
         'Identity store failure for '
         '${_maskSessionKey('$peerId:$sessionDeviceId')} (transient): '
         '${e.runtimeType}',
+        code: identityStoreTransientCode,
       );
     }
   }
@@ -714,7 +755,8 @@ class SignalProtocolService {
 
   /// Whether a session's stored remote IK is the bound IK. A session with no
   /// stored remote IK does not match: every session made or restored since
-  /// 0.3.0 stores it (createSession / _receiveSession, toJson / fromJson);
+  /// 0.3.0 stores it (createSession / _deriveReceivedSession, toJson /
+  /// fromJson);
   /// only sessions from before identity bindings lack it, and they are
   /// purged, never labelled by inference.
   static bool _sessionMatchesBound(Uint8List? sessionIk, Uint8List boundIk) =>
@@ -785,6 +827,13 @@ class SignalProtocolService {
   /// With a [certifiedIdentityKey], a session established with another
   /// identity is never tried — its ratchet does not move for a message it
   /// must not open.
+  ///
+  /// A session that recognises the message as a copy of one it opened
+  /// ([DuplicateMessageException]) or as one whose key it dropped
+  /// ([MessageKeyEvictedException]) stops the loop: the message is that
+  /// session's, no other may open it, and it is no decrypt failure. Its state
+  /// is restored (the check runs before anything moves) and the exception is
+  /// rethrown.
   _TrialDecryptResult? _trialDecrypt(
     List<DoubleRatchetSession> sessions,
     EncryptedMessage encrypted,
@@ -797,6 +846,12 @@ class SignalProtocolService {
       try {
         final plaintext = session.decrypt(encrypted);
         return _TrialDecryptResult(session, plaintext);
+      } on DuplicateMessageException {
+        sessions[i] = DoubleRatchetSession.fromJson(snapshot);
+        rethrow;
+      } on MessageKeyEvictedException {
+        sessions[i] = DoubleRatchetSession.fromJson(snapshot);
+        rethrow;
       } catch (_) {
         // Restore the mutated state in-place. The freshly deserialized
         // instance replaces the corrupted one at the same index.
@@ -940,11 +995,42 @@ class SignalProtocolService {
   /// for tests and tools only. [clock] is the time source of the archive TTL,
   /// the base-key retention and the signed-prekey timers (default
   /// [DateTime.now]; tests move it).
+  ///
+  /// [sealedWindows] must be the same windows the caller gives its
+  /// [SealedSenderService]. [baseKeyRetention] defaults to twice their
+  /// [SealedTimeWindows.maxWindow] (16 days with the defaults); a shorter one
+  /// is refused with [ArgumentError] (F-09). The retention follows the windows
+  /// given HERE: give the same windows to the [SealedSenderService], or a
+  /// wider window there reopens the gap.
+  /// [openedJournal] bounds the opened journal (see [openedFor]); its lifetime
+  /// defaults to [SealedTimeWindows.maxWindow].
   SignalProtocolService({
     required VerifiedIdentityStore identityStore,
     DateTime Function()? clock,
+    SealedTimeWindows sealedWindows = const SealedTimeWindows(),
+    Duration? baseKeyRetention,
+    OpenedJournalLimits openedJournal = const OpenedJournalLimits(),
   })  : _identityStore = identityStore,
-        _clock = clock ?? DateTime.now;
+        _clock = clock ?? DateTime.now,
+        _sealedWindows = sealedWindows.frozen(),
+        _baseKeyRetention = baseKeyRetention ?? sealedWindows.maxWindow * 2,
+        _journalLimits = openedJournal,
+        _journalLifetime = openedJournal.lifetime ?? sealedWindows.maxWindow {
+    openedJournal.validate();
+    if (_baseKeyRetention < sealedWindows.maxWindow * 2) {
+      throw ArgumentError.value(
+          baseKeyRetention,
+          'baseKeyRetention',
+          'must be at least twice the largest Sealed Sender window '
+              '(${sealedWindows.maxWindow * 2})');
+    }
+  }
+
+  /// The Sealed Sender windows this service's retention is derived from.
+  final SealedTimeWindows _sealedWindows;
+
+  /// The Sealed Sender windows given to the constructor.
+  SealedTimeWindows get sealedWindows => _sealedWindows;
 
   /// The Identity Binding v1 store.
   VerifiedIdentityStore get identityStore => _identityStore;
@@ -1028,6 +1114,101 @@ class SignalProtocolService {
       });
     }
     return result;
+  }
+
+  /// Whether the one-time prekey [keyId] is still held. It goes only when the
+  /// first message that used it decrypts — a junk prekey message naming it
+  /// does not burn it.
+  bool hasOneTimePreKey(int keyId) => _oneTimePreKeys.containsKey(keyId);
+
+  // ---------------------------------------------------------------------------
+  // Opened journal
+  // ---------------------------------------------------------------------------
+
+  /// Plaintexts of messages opened but whose result the caller has not stored
+  /// yet, keyed by the hex of the caller's key (with Sealed Sender,
+  /// [UnsealedMessage.recordKey]), oldest first. Written in the same
+  /// synchronous step as the ratchet state that produced the plaintext and
+  /// saved with it, so a copy that arrives after a crash between "decrypted"
+  /// and "stored" still finds its plaintext ([openedFor]) instead of reading as
+  /// a plain duplicate. Bounded by [OpenedJournalLimits].
+  final Map<String, _OpenedEntry> _openedJournal = {};
+  int _openedJournalBytes = 0;
+  final OpenedJournalLimits _journalLimits;
+  final Duration _journalLifetime;
+
+  /// How long an entry of the opened journal is kept.
+  Duration get openedJournalLifetime => _journalLifetime;
+
+  void _keepOpened(Uint8List key, Uint8List plaintext) {
+    final nowMs = _now().millisecondsSinceEpoch;
+    _purgeOpenedJournal(nowMs);
+    final hex = _bytesToHex(key);
+    _dropOpened(hex);
+    // Larger than the whole cap: not kept (a copy then reads as a plain
+    // duplicate).
+    if (plaintext.length > _journalLimits.maxBytes) return;
+    _openedJournal[hex] =
+        _OpenedEntry(Uint8List.fromList(plaintext), nowMs);
+    _openedJournalBytes += plaintext.length;
+    _enforceJournalCaps();
+  }
+
+  bool _dropOpened(String hex) {
+    final gone = _openedJournal.remove(hex);
+    if (gone == null) return false;
+    _openedJournalBytes -= gone.plaintext.length;
+    gone.plaintext.fillRange(0, gone.plaintext.length, 0);
+    return true;
+  }
+
+  void _clearOpenedJournal() {
+    for (final e in _openedJournal.values) {
+      e.plaintext.fillRange(0, e.plaintext.length, 0);
+    }
+    _openedJournal.clear();
+    _openedJournalBytes = 0;
+  }
+
+  void _enforceJournalCaps() {
+    while (_openedJournal.length > _journalLimits.maxEntries ||
+        _openedJournalBytes > _journalLimits.maxBytes) {
+      _dropOpened(_openedJournal.keys.first);
+    }
+  }
+
+  void _purgeOpenedJournal(int nowMs) {
+    final lifetimeMs = _journalLifetime.inMilliseconds;
+    final expired = [
+      for (final e in _openedJournal.entries)
+        if (nowMs - e.value.keptAtMs >= lifetimeMs) e.key,
+    ];
+    expired.forEach(_dropOpened);
+  }
+
+  /// The plaintext kept for [key] by `decryptMessage(keepOpenedAs: key)`, or
+  /// null (never kept, forgotten, expired or pushed out). A copy.
+  ///
+  /// For a copy of a message ([DuplicateMessageException] or
+  /// `DuplicatePreKeyMessageException(alreadySeen: true)`): a plaintext here
+  /// means the first delivery was opened but its result never stored — use
+  /// it, idempotently (the effect may have been applied once already); null
+  /// means the result was stored — drop the copy.
+  Uint8List? openedFor(Uint8List key) {
+    _purgeOpenedJournal(_now().millisecondsSinceEpoch);
+    final entry = _openedJournal[_bytesToHex(key)];
+    return entry == null ? null : Uint8List.fromList(entry.plaintext);
+  }
+
+  /// The caller stored the result of [key]'s message: drop its kept plaintext.
+  /// Call it on EVERY terminal branch (stored, refused after decrypt, payload
+  /// unparseable), before recording the envelope consumed and acknowledging.
+  /// Returns whether there was one; then the change must reach disk
+  /// ([archiveDecryptDirty] is set — save the store).
+  bool forgetOpened(Uint8List key) {
+    final removed = _dropOpened(_bytesToHex(key));
+    if (removed) _archiveDecryptDirty = true;
+    return removed;
   }
 
   /// Build a PreKey bundle suitable for uploading to the server.
@@ -1179,20 +1360,19 @@ class SignalProtocolService {
     );
   }
 
-  /// Process an incoming pre-key message and establish a session as receiver.
-  ///
-  /// This is called internally during decryptMessage when messageType == 2.
+  /// Derive the session an incoming pre-key message asks for, as receiver —
+  /// with no side effect: the session is not kept and the one-time prekey is
+  /// only read. [_adoptReceivedSession] keeps both once the first message
+  /// decrypted (libsignal's order), so a junk prekey message burns nothing.
   ///
   /// Identity admission has already run in [decryptMessage] BEFORE this
-  /// method touches any SPK/OPK material, so a rejected sender cannot burn
-  /// our one-time prekeys.
-  Future<void> _receiveSession({
-    required String sessionKey,
+  /// method touches any SPK/OPK material.
+  _ReceivedSession _deriveReceivedSession({
     required Uint8List remoteIdentityKey,
     required Uint8List remoteEphemeralKey,
     required int signedPreKeyId,
     int? oneTimePreKeyId,
-  }) async {
+  }) {
     _ensureIdentity();
 
     final spk = _signedPreKeys[signedPreKeyId];
@@ -1207,18 +1387,12 @@ class SignalProtocolService {
       final opk = _oneTimePreKeys[oneTimePreKeyId];
       if (opk != null) {
         opkPrivate = opk.privateKey;
-        // One-time prekeys are single-use — remove after consumption
-        _oneTimePreKeys.remove(oneTimePreKeyId);
       } else {
         // Fail loud: the sender's bundle named a one-time prekey we no longer
         // hold. Going ahead with opkPrivate=null would silently drop X3DH from
         // 5-DH to 4-DH while the sender ran the 5-DH path, so both sides would
         // derive different shared secrets and every message would stay
-        // undecryptable until a session reset. Throwing lets the caller's
-        // decrypt-failure path (archive / reset / retry) recover instead of
-        // caching a permanently-poisoned session. The root cause is upstream
-        // (server OPK race, or a crash between upload and persist); this
-        // guard makes the symptom recoverable. Only prekey IDs are logged —
+        // undecryptable until a session reset. Only prekey IDs are logged —
         // never key material.
         throw SignalProtocolException(
           'One-time prekey #$oneTimePreKeyId requested by sender but not in '
@@ -1244,16 +1418,20 @@ class SignalProtocolService {
     )
       ..remoteIdentityKey = Uint8List.fromList(remoteIdentityKey)
       ..remoteBaseKey = Uint8List.fromList(remoteEphemeralKey);
+    return _ReceivedSession(session, oneTimePreKeyId);
+  }
 
-    // Append to multi-session list. Existing sessions (e.g. from a prior
-    // outgoing X3DH) are KEPT — they're needed to decrypt in-flight messages
-    // encrypted with the old shared secret. LRU eviction at the limit.
-    _appendSession(sessionKey, session);
-
-    // Cache remote identity key for Sealed Sender seal().
+  /// Keep a session derived by [_deriveReceivedSession] whose first message
+  /// decrypted: append it (existing sessions are KEPT for in-flight messages
+  /// of an older shared secret, LRU at the limit), spend its one-time prekey,
+  /// cache the peer's identity key for Sealed Sender seal().
+  void _adoptReceivedSession(String sessionKey, _ReceivedSession received) {
+    _appendSession(sessionKey, received.session);
+    final opkId = received.oneTimePreKeyId;
+    if (opkId != null) _oneTimePreKeys.remove(opkId);
     final peerId = sessionKey.substring(0, sessionKey.lastIndexOf(':'));
-    _remoteIdentityKeys[peerId] = Uint8List.fromList(remoteIdentityKey);
-
+    _remoteIdentityKeys[peerId] =
+        Uint8List.fromList(received.session.remoteIdentityKey!);
     debugPrint(
       '[SignalProtocolService] Session received from '
       '${_maskSessionKey(sessionKey)} via X3DH '
@@ -1347,7 +1525,7 @@ class SignalProtocolService {
     // (type-2) message was lost could never establish the inbound session.
     // Emitting the same X3DH header repeatedly is safe: the receiver consumes
     // the one-time prekey exactly once (decryptMessage trials the existing
-    // session before _receiveSession) and the send chain advances normally —
+    // session before deriving a new one) and the send chain advances normally —
     // only the wire wrapper differs.
 
     return {
@@ -1384,13 +1562,16 @@ class SignalProtocolService {
   ///    binding deviceId == [envelopeDeviceId] (the device named by the
   ///    envelope / sealed sender certificate — pass it whenever the
   ///    transport authenticates one), and the epoch latch;
-  ///  - no embedded binding: latched sender -> rejected (downgrade);
-  ///    otherwise [identityDirectoryLookup] (a NON-consuming identity lookup;
-  ///    cache it per sender) is consulted, only when no existing session
-  ///    decrypts the message: a server-held binding for the header IK is
-  ///    verified and admitted, anything else is refused (bindingRequired).
+  ///  - no embedded binding: refused at once (downgrade when the sender is
+  ///    latched, else bindingRequired). There is no directory lookup on the
+  ///    receive path: it would tell the server whether this device knows the
+  ///    sender.
   /// For a bound sender, sessions whose remote IK differs from the bound IK
   /// are purged before any trial decrypt, including archived ones.
+  ///
+  /// [keepOpenedAs] (with Sealed Sender, [UnsealedMessage.recordKey]): keep
+  /// the plaintext in the opened journal under this key until [forgetOpened]
+  /// — see [openedFor].
   ///
   /// [certifiedIdentityKey] is the X25519 identity key the transport
   /// authenticated for the sender — with Sealed Sender, the certificate's
@@ -1401,12 +1582,27 @@ class SignalProtocolService {
   /// decision: pass `null` only for a transport that authenticates no
   /// identity key.
   ///
-  /// Replays: a session made from an incoming prekey message records the
-  /// sender's base key. A later prekey message with the same base key is
-  /// opened by that state only — whether it is active, archived or retained
-  /// (48 h from its creation) — and one it cannot open throws
-  /// [DuplicatePreKeyMessageException]. Drop such a message: make no
-  /// session, send no reset and no receipt.
+  /// Outcomes besides the plaintext — none of them is a reason to reset a
+  /// session:
+  ///  - [DuplicateMessageException]: a copy of a message a session already
+  ///    opened. Drop it (or use the plaintext kept under [keepOpenedAs], see
+  ///    [openedFor]).
+  ///  - [MessageKeyEvictedException]: a message of a session whose skipped
+  ///    key was pushed out by the limit — lost on this device.
+  ///  - [DuplicatePreKeyMessageException]: a prekey message whose base key
+  ///    already made a state (kept [baseKeyRetention] from its creation, across
+  ///    LRU eviction, the archive and restarts) and that state did not open
+  ///    it. `alreadySeen: true` — a plain copy, drop it; `false` — a real
+  ///    message nobody can open, reported once.
+  ///  - [MalformedMessageException]: the message does not parse.
+  ///  - [IdentityBindingInvalidException]: the sender's identity is refused.
+  ///  - any other [SignalProtocolException]: no session could decrypt it.
+  ///
+  /// The one-time prekey a first message names is spent only once that
+  /// message decrypted; the base-key check, the prekey read, the decrypt, the
+  /// prekey spend and the base-key record run in one synchronous step after
+  /// the last await, so two first messages of one base key never make two
+  /// sessions.
   ///
   /// IMPORTANT: Never log the returned plaintext.
   Future<Uint8List> decryptMessage({
@@ -1416,27 +1612,25 @@ class SignalProtocolService {
     required int messageType,
     required Uint8List? certifiedIdentityKey,
     String? envelopeDeviceId,
-    Future<RemoteIdentityDirectory?> Function()? identityDirectoryLookup,
+    Uint8List? keepOpenedAs,
   }) async {
     final sessionKey = '$senderId:$deviceId';
+    // The plaintext goes into the opened journal in the same synchronous step
+    // as the ratchet state that produced it, so no saved store holds the one
+    // without the other.
+    Uint8List kept(Uint8List plaintext) {
+      if (keepOpenedAs != null) _keepOpened(keepOpenedAs, plaintext);
+      return plaintext;
+    }
 
     if (messageType == 2) {
-      // Pre-key message handling.
-      // 1. Try every existing session first (snapshot/restore on failure).
-      //    Handles the case where the sender retried a prekey msg and we've
-      //    already processed it once — the inner message is decryptable by
-      //    an existing session.
-      // 2. If none works, derive a NEW session via _receiveSession (which
-      //    APPENDS, not replaces — see _appendSession). Then try the new
-      //    session. If the new session also fails, remove it (broken).
-      final _PreKeyMessageData parsed;
-      try {
-        parsed = _deserializePreKeyMessage(ciphertext);
-      } on FormatException catch (e) {
-        throw SignalProtocolException(
-          'Malformed pre-key message for ${_maskSessionKey(sessionKey)}: $e',
-        );
-      }
+      // Pre-key message handling:
+      // 1. The state made from this base key, if any, alone may open it.
+      // 2. Else every existing session (snapshot/restore on failure) — the
+      //    sender re-sends prekey messages until it hears back.
+      // 3. Else a new session is derived; it is kept, and its one-time
+      //    prekey spent, only if the message decrypts.
+      final parsed = _parsePreKeyMessage(ciphertext, sessionKey);
 
       // The X3DH initiator is the identity the transport certified (Sealed
       // Sender Step 9, enforced here as well as by resolveSealedMessageType).
@@ -1451,29 +1645,27 @@ class SignalProtocolService {
         );
       }
 
-      // Identity Binding v1: offline admission first (embedded binding). A
-      // null result means "binding-less sender, not latched" — resolved with
-      // the directory lookup only if no existing session decrypts the
-      // message.
-      var admitted = await _admitForReceive(
+      // Identity Binding v1: offline admission (embedded binding) — a prekey
+      // message without one is refused here. This is the last await.
+      final admitted = await _admitForReceive(
         peerId: senderId,
         sessionDeviceId: deviceId,
         envelopeDeviceId: envelopeDeviceId,
         parsed: parsed,
-        directoryLookup: null,
       );
-      if (admitted != null) {
-        _purgeSessionsNotMatching(senderId, admitted.identityKey);
-      } else {
-        await enforceBoundSessions(senderId);
-      }
+
+      // From here to the end of this branch nothing awaits: the base-key
+      // check, the one-time prekey read, the decrypt, the prekey spend and the
+      // base-key record are one step, so two first messages of the same base
+      // key cannot both make a session.
+      _purgeSessionsNotMatching(senderId, admitted.identityKey);
 
       // A state was already made from this base key — only it may open the
       // message; anything it cannot open is a duplicate (a replay, or a copy
       // after the ratchet moved on) and is dropped.
       final byBaseKey = _decryptWithBaseKeyState(sessionKey,
           parsed.ephemeralKey, parsed.encryptedMessage, certifiedIdentityKey);
-      if (byBaseKey != null) return byBaseKey;
+      if (byBaseKey != null) return kept(byBaseKey);
 
       final existing = _sessions[sessionKey];
       if (existing != null && existing.isNotEmpty) {
@@ -1487,79 +1679,57 @@ class SignalProtocolService {
           // prekey session cannot derive the peer's type-2 send chain. Kept
           // for symmetry with the type-1 primary retire point below.
           _clearPrekeyState(result.session);
-          return result.plaintext;
+          return kept(result.plaintext);
         }
       }
 
-      // No existing session decrypted → a new session will be derived. A
-      // binding-less sender is resolved now (non-consuming lookup) — admitted
-      // only through a server-held binding for the header IK, else refused.
-      if (admitted == null) {
-        admitted = await _admitForReceive(
-          peerId: senderId,
-          sessionDeviceId: deviceId,
-          envelopeDeviceId: envelopeDeviceId,
-          parsed: parsed,
-          directoryLookup: identityDirectoryLookup ?? () async => null,
-        );
-        if (admitted != null) {
-          _purgeSessionsNotMatching(senderId, admitted.identityKey);
-        }
-      }
-
-      // Persistent-PreKey reset-race guard: now that the initiator sustains
-      // type-2 until the peer replies, a re-sent type-2 can arrive after we
-      // archived/reset the session AND its one-time prekey was already
-      // consumed by the first copy — _receiveSession then throws (OPK gone)
-      // BEFORE we reach the new-session archive fallback below. The same
-      // in-flight message, had it been type-1, would have hit the type-1
-      // archive fallback and recovered. Give type-2 the same recovery: on a
-      // _receiveSession failure that is NOT an identity rejection, consult
-      // the archive before rethrowing. IdentityBindingInvalidException MUST
-      // propagate untouched so it routes to identity handling — never
-      // silently archive-fallback past it.
+      // Persistent-PreKey reset-race guard: a re-sent type-2 can arrive after
+      // we archived/reset the session AND its one-time prekey was already
+      // spent by the first copy — deriving then throws (OPK gone). Consult the
+      // archive before giving up, as type-1 does. Identity rejections never
+      // reach this point (admission ran above).
+      final _ReceivedSession received;
       try {
-        await _receiveSession(
-          sessionKey: sessionKey,
+        received = _deriveReceivedSession(
           remoteIdentityKey: parsed.identityKey,
           remoteEphemeralKey: parsed.ephemeralKey,
           signedPreKeyId: parsed.signedPreKeyId,
           oneTimePreKeyId: parsed.oneTimePreKeyId,
         );
-      } on IdentityBindingInvalidException {
-        rethrow;
-      } catch (_) {
+      } catch (e) {
         final archivedResult = _tryDecryptFromArchive(
             sessionKey, parsed.encryptedMessage, certifiedIdentityKey);
         if (archivedResult != null) {
           _archiveDecryptDirty = true;
-          return archivedResult;
+          return kept(archivedResult);
         }
-        rethrow;
+        if (e is SignalProtocolException) rethrow;
+        // X3DH refused a key of the header (a small-order point).
+        throw MalformedMessageException(
+          'Pre-key message for ${_maskSessionKey(sessionKey)} carries an '
+          'invalid X3DH key (${e.runtimeType})',
+        );
       }
 
-      // _receiveSession appended the new session to the end via _appendSession.
-      final list = _sessions[sessionKey]!;
-      final newSession = list.last;
       try {
-        final plaintext = newSession.decrypt(parsed.encryptedMessage);
-        // newSession is already last (MRU). No need to mark.
-        _recordBaseKey(sessionKey, newSession);
-        return plaintext;
-      } catch (e) {
-        // The newly derived session can't decrypt either — it's broken.
-        // Remove it so it doesn't pollute future trial decrypts.
-        list.removeLast();
-        if (list.isEmpty) _sessions.remove(sessionKey);
-
-        // Try archived sessions before giving up.
+        final plaintext = received.session.decrypt(parsed.encryptedMessage);
+        _adoptReceivedSession(sessionKey, received);
+        _recordBaseKey(sessionKey, received.session,
+            opened: parsed.encryptedMessage);
+        return kept(plaintext);
+      } catch (_) {
+        // The newly derived session cannot decrypt — it was never kept, and
+        // its one-time prekey stays. Try archived sessions before giving up.
         final archivedResult = _tryDecryptFromArchive(
             sessionKey, parsed.encryptedMessage, certifiedIdentityKey);
         if (archivedResult != null) {
           _archiveDecryptDirty = true;
-          return archivedResult;
+          return kept(archivedResult);
         }
-        rethrow;
+        throw SignalProtocolException(
+          'Pre-key message for ${_maskSessionKey(sessionKey)} did not '
+          'decrypt (a new session and every archived session tried).',
+        );
       }
     }
 
@@ -1578,17 +1748,8 @@ class SignalProtocolService {
       );
     }
 
-    // Deserialize (after the cheap session-presence check). Convert parse
-    // failures to SignalProtocolException so callers do not leak raw
-    // FormatException to their error-handling layers.
-    final EncryptedMessage encrypted;
-    try {
-      encrypted = _deserializeNormalMessage(ciphertext);
-    } on FormatException catch (e) {
-      throw SignalProtocolException(
-        'Malformed ciphertext for ${_maskSessionKey(sessionKey)}: $e',
-      );
-    }
+    // Deserialize (after the cheap session-presence check).
+    final encrypted = _parseNormalMessage(ciphertext, sessionKey);
 
     // Trial decrypt across all active sessions (MRU first).
     if (hasActive) {
@@ -1604,7 +1765,7 @@ class SignalProtocolService {
         // session the peer has not yet received to type-1, making it
         // permanently undecryptable). Idempotent on established sessions.
         _clearPrekeyState(result.session);
-        return result.plaintext;
+        return kept(result.plaintext);
       }
     }
 
@@ -1615,7 +1776,7 @@ class SignalProtocolService {
         _tryDecryptFromArchive(sessionKey, encrypted, certifiedIdentityKey);
     if (archivedResult != null) {
       _archiveDecryptDirty = true;
-      return archivedResult;
+      return kept(archivedResult);
     }
 
     // Both active and archived sessions failed.
@@ -1625,6 +1786,38 @@ class SignalProtocolService {
       'No session in ${_maskSessionKey(sessionKey)} could decrypt the message '
       '($activeCount active + $archivedCount archived sessions tried).',
     );
+  }
+
+  /// Whether a failure to open a sealed message from [senderId], whose
+  /// certificate (and static layer) named [certifiedIdentityKey], may be
+  /// attributed to that account: only when this device's record of it is
+  /// bound and its identity key is [certifiedIdentityKey] (constant time). A
+  /// bound record with another key (a reinstall whose old envelope came late,
+  /// or a server's own key) and no bound record at all are not attributed —
+  /// do nothing in that account's name and record no consumed envelope.
+  /// Judged from the identity store (no network: a lookup would tell the
+  /// server whether this device knows the account) when the failure happens —
+  /// a prekey message's admission has bound the record by then. A store that
+  /// cannot be read is a transient [SignalProtocolException]: do not
+  /// acknowledge the message then.
+  Future<bool> attributeFailure(
+      String senderId, Uint8List certifiedIdentityKey) async {
+    final VerifiedIdentityRecord? record;
+    try {
+      record = await _identityStore.getFresh(senderId);
+    } catch (e) {
+      throw SignalProtocolException(
+        'Identity store failure for ${_maskSessionKey(senderId)} '
+        '(transient): ${e.runtimeType}',
+        code: identityStoreTransientCode,
+      );
+    }
+    final ik = record?.identityKey;
+    return record != null &&
+        record.bound &&
+        ik != null &&
+        ik.length == certifiedIdentityKey.length &&
+        constantTimeEquals(ik, certifiedIdentityKey);
   }
 
   // ---------------------------------------------------------------------------
@@ -1650,6 +1843,9 @@ class SignalProtocolService {
   /// leaves either the previous store or the new one — never a torn
   /// ciphertext that would fail to decrypt and lose every session.
   Future<bool> saveSessionStore(String path) async {
+    // Cleared now (a change made while the write is in flight sets it again)
+    // and put back when the bytes do not reach disk.
+    final wasDirty = _archiveDecryptDirty;
     _archiveDecryptDirty = false;
     final store = <String, dynamic>{};
 
@@ -1688,6 +1884,19 @@ class SignalProtocolService {
     }
     if (baseKeyMap.isNotEmpty) {
       store['retainedBaseKeys'] = baseKeyMap;
+    }
+
+    // The opened journal, with the ratchet state that produced it.
+    _purgeOpenedJournal(_now().millisecondsSinceEpoch);
+    if (_openedJournal.isNotEmpty) {
+      store['openedJournal'] = [
+        for (final e in _openedJournal.entries)
+          {
+            'k': e.key,
+            'p': base64Encode(e.value.plaintext),
+            't': e.value.keptAtMs,
+          },
+      ];
     }
 
     // Identity
@@ -1781,10 +1990,12 @@ class SignalProtocolService {
         debugPrint('[SignalProtocolService] saveSessionStore SKIPPED — '
             'no encryption key set. Caller must invoke '
             'setStoreEncryptionKey() before persisting.');
-        return false;
+        if (wasDirty) _archiveDecryptDirty = true;
+      return false;
       }
     } catch (e) {
       debugPrint('[SignalProtocolService] Failed to save session store: $e');
+      if (wasDirty) _archiveDecryptDirty = true;
       return false;
     }
   }
@@ -1806,7 +2017,7 @@ class SignalProtocolService {
   ///
   /// The store is never read as plaintext: without a store encryption key
   /// nothing is loaded, and a file that does not decrypt under the key is
-  /// refused whole. (Before 0.5.0 a store that failed to decrypt was read as
+  /// refused whole. (Before 0.6.0 a store that failed to decrypt was read as
   /// plaintext JSON on the first load of a process — a file planted on disk
   /// could install identity keys and sessions.)
   Future<void> loadSessionStore(String path) async {
@@ -1925,6 +2136,27 @@ class SignalProtocolService {
         _purgeExpiredBaseKeys();
       }
 
+      // The opened journal.
+      _clearOpenedJournal();
+      final journal = store['openedJournal'];
+      if (journal is List) {
+        for (final item in journal) {
+          if (item is! Map) continue;
+          final k = item['k'], p = item['p'], t = item['t'];
+          if (k is! String || p is! String || t is! int) continue;
+          final Uint8List plaintext;
+          try {
+            plaintext = base64Decode(p);
+          } on FormatException {
+            continue; // one bad entry must not stop the rest of the load
+          }
+          _openedJournal[k] = _OpenedEntry(plaintext, t);
+          _openedJournalBytes += plaintext.length;
+        }
+        _purgeOpenedJournal(_now().millisecondsSinceEpoch);
+        _enforceJournalCaps();
+      }
+
       // Signed prekeys
       final spkMap = store['signedPreKeys'] as Map<String, dynamic>?;
       if (spkMap != null) {
@@ -2031,28 +2263,67 @@ class SignalProtocolService {
     return Uint8List.fromList(utf8.encode(jsonEncode(msgJson)));
   }
 
-  /// Parse a pre-key message to extract X3DH params and inner encrypted message.
-  _PreKeyMessageData _deserializePreKeyMessage(Uint8List data) {
-    final json = jsonDecode(utf8.decode(data)) as Map<String, dynamic>;
-    final rawBinding = json['identityBinding'];
-    final binding = rawBinding == null
-        ? null
-        : EmbeddedIdentityBinding.tryParse(rawBinding);
-    return _PreKeyMessageData(
-      binding: binding,
-      bindingUnparseable: rawBinding != null && binding == null,
-      identityKey: _hexToBytes(json['identityKey'] as String),
-      ephemeralKey: _hexToBytes(json['ephemeralKey'] as String),
-      signedPreKeyId: json['signedPreKeyId'] as int? ?? 1,
-      oneTimePreKeyId: json['oneTimePreKeyId'] as int?,
-      encryptedMessage: EncryptedMessage.fromJson(json),
-    );
+  /// Parse a pre-key message: X3DH parameters and the inner encrypted
+  /// message. Anything malformed is a [MalformedMessageException].
+  _PreKeyMessageData _parsePreKeyMessage(Uint8List data, String sessionKey) {
+    try {
+      final json = _decodeObject(data);
+      final rawBinding = json['identityBinding'];
+      final binding = rawBinding == null
+          ? null
+          : EmbeddedIdentityBinding.tryParse(rawBinding);
+      final spkId = json['signedPreKeyId'];
+      final opkId = json['oneTimePreKeyId'];
+      if ((spkId != null && spkId is! int) ||
+          (opkId != null && opkId is! int)) {
+        throw const FormatException('prekey id is not an integer');
+      }
+      return _PreKeyMessageData(
+        binding: binding,
+        bindingUnparseable: rawBinding != null && binding == null,
+        identityKey: _strictKey(json['identityKey'], 'identityKey'),
+        ephemeralKey: _strictKey(json['ephemeralKey'], 'ephemeralKey'),
+        signedPreKeyId: spkId as int? ?? 1,
+        oneTimePreKeyId: opkId as int?,
+        encryptedMessage: EncryptedMessage.fromJson(json),
+      );
+    } on FormatException catch (e) {
+      throw MalformedMessageException(
+          'Malformed pre-key message for ${_maskSessionKey(sessionKey)}: '
+          '${e.message}');
+    }
   }
 
-  /// Parse a normal (non-prekey) encrypted message.
-  EncryptedMessage _deserializeNormalMessage(Uint8List data) {
-    final json = jsonDecode(utf8.decode(data)) as Map<String, dynamic>;
-    return EncryptedMessage.fromJson(json);
+  /// Parse a normal (non-prekey) encrypted message; anything malformed is a
+  /// [MalformedMessageException].
+  EncryptedMessage _parseNormalMessage(Uint8List data, String sessionKey) {
+    try {
+      return EncryptedMessage.fromJson(_decodeObject(data));
+    } on FormatException catch (e) {
+      throw MalformedMessageException(
+          'Malformed ciphertext for ${_maskSessionKey(sessionKey)}: '
+          '${e.message}');
+    }
+  }
+
+  /// UTF-8 JSON object, or [FormatException] (not UTF-8, not JSON, not an
+  /// object).
+  static Map<String, dynamic> _decodeObject(Uint8List data) {
+    final Object? decoded = jsonDecode(utf8.decode(data));
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('not a JSON object');
+    }
+    return decoded;
+  }
+
+  static final RegExp _hexPattern = RegExp(r'^[0-9a-fA-F]*$');
+
+  /// A 32-byte key as strict hex, or [FormatException].
+  static Uint8List _strictKey(Object? value, String field) {
+    if (value is! String || value.length != 64 || !_hexPattern.hasMatch(value)) {
+      throw FormatException('$field is not a 32-byte hex key');
+    }
+    return _hexToBytes(value);
   }
 
   /// Recover the Signal message type (1 = normal, 2 = prekey) from an
@@ -2082,17 +2353,18 @@ class SignalProtocolService {
   /// embedded in the X3DH header MUST equal [certIdentityKey] (the identity
   /// the server-signed sender certificate vouches for), compared in constant
   /// time. A mismatch means the authenticated sender and the X3DH initiator
-  /// identity disagree — rejected with the same opaque `StateError('Sealed
-  /// message rejected')` every other unseal rejection uses (oracle-safe).
+  /// identity disagree — a [SignalProtocolException] with code
+  /// `IDENTITY_NOT_CERTIFIED`, the same refusal [decryptMessage] gives.
   /// Normal messages have no X3DH header to cross-check; their session
   /// lookup is already keyed on the certificate-authenticated sender, so a
   /// wrong-identity certificate cannot decrypt a victim's session.
   ///
   /// Robustness: a non-JSON / structurally-unparseable ciphertext degrades
   /// to messageType 1 (it then rides the normal trial-decrypt + retry path).
-  /// A structurally-valid prekey header that fails validation — malformed
-  /// hex in `identityKey`, or an identity failing the Step 9 cross-check —
-  /// throws instead: that is a genuine rejection, not a normal message.
+  /// A structurally-valid prekey header that fails validation throws instead:
+  /// an `identityKey` that is not a 32-byte hex key is a
+  /// [MalformedMessageException], an identity failing the Step 9 cross-check
+  /// `IDENTITY_NOT_CERTIFIED` — a genuine rejection, not a normal message.
   /// Callers should invoke this inside the same `try` as [decryptMessage] so
   /// any such throw lands on their normal decrypt-failure path.
   int resolveSealedMessageType(
@@ -2113,10 +2385,19 @@ class SignalProtocolService {
       return 1; // Normal message — no X3DH header present.
     }
     // Prekey message: bind the X3DH initiator identity to the certificate.
-    final x3dhIdentity = _hexToBytes(idHex);
+    final Uint8List x3dhIdentity;
+    try {
+      x3dhIdentity = _strictKey(idHex, 'identityKey');
+    } on FormatException catch (e) {
+      throw MalformedMessageException(
+          'Malformed pre-key header: ${e.message}');
+    }
     if (x3dhIdentity.length != certIdentityKey.length ||
         !_constantTimeBytesEqual(x3dhIdentity, certIdentityKey)) {
-      throw StateError('Sealed message rejected');
+      throw const SignalProtocolException(
+        'Pre-key message identity is not the certified sender identity',
+        code: 'IDENTITY_NOT_CERTIFIED',
+      );
     }
     return 2;
   }
@@ -2207,12 +2488,28 @@ class _RetainedBaseKey {
     required this.hash,
     required this.createdAt,
     this.sessionJson,
-  });
+    List<String>? seen,
+  }) : seen = seen ?? <String>[];
+
+  /// Messages remembered per base key: a prekey message is re-sent until the
+  /// first reply, so a burst before it fits. Past it the oldest is forgotten
+  /// — a copy of it would then be reported once more.
+  static const int maxSeen = 256;
 
   /// Hex SHA-256 of the base key.
   final String hash;
   final DateTime createdAt;
   Map<String, dynamic>? sessionJson;
+
+  /// Digests ([SignalProtocolService._messageDigest]) of the prekey messages
+  /// seen under this base key — opened or reported lost — oldest first.
+  final List<String> seen;
+
+  void remember(String digest) {
+    if (seen.contains(digest)) return;
+    seen.add(digest);
+    if (seen.length > maxSeen) seen.removeAt(0);
+  }
 
   bool expired(Duration retention, DateTime now) =>
       now.difference(createdAt) > retention;
@@ -2221,6 +2518,7 @@ class _RetainedBaseKey {
         'hash': hash,
         'createdAt': createdAt.millisecondsSinceEpoch,
         if (sessionJson != null) 'sessionJson': sessionJson,
+        if (seen.isNotEmpty) 'seen': seen,
       };
 
   factory _RetainedBaseKey.fromJson(Map<String, dynamic> json) =>
@@ -2231,7 +2529,70 @@ class _RetainedBaseKey {
         sessionJson: json['sessionJson'] == null
             ? null
             : Map<String, dynamic>.from(json['sessionJson'] as Map),
+        seen: (json['seen'] as List?)?.whereType<String>().toList(),
       );
+}
+
+/// [SealingIdentity] over the service's identity key pair — the private key
+/// stays here.
+class _ServiceSealingIdentity implements SealingIdentity {
+  _ServiceSealingIdentity(this._pair);
+
+  final X25519KeyPair _pair;
+
+  @override
+  Uint8List get publicKey => Uint8List.fromList(_pair.publicKey);
+
+  @override
+  Uint8List dh(Uint8List peerPublic) => x25519Dh(_pair.privateKey, peerPublic);
+}
+
+/// One entry of the opened journal.
+class _OpenedEntry {
+  _OpenedEntry(this.plaintext, this.keptAtMs);
+
+  final Uint8List plaintext;
+  final int keptAtMs;
+}
+
+/// Bounds of the opened journal ([SignalProtocolService.openedFor]): at most
+/// [maxEntries] entries and [maxBytes] bytes of plaintext (oldest out first),
+/// each kept at most [lifetime] (null: the largest Sealed Sender window, 8
+/// days by default — the journal is needed only between decrypt and commit,
+/// and a redelivery older than the window is refused by unseal anyway).
+class OpenedJournalLimits {
+  const OpenedJournalLimits({
+    this.maxEntries = 2000,
+    this.maxBytes = 4 * 1024 * 1024,
+    this.lifetime,
+  });
+
+  final int maxEntries;
+  final int maxBytes;
+  final Duration? lifetime;
+
+  /// Throws [ArgumentError] for limits that keep nothing.
+  void validate() {
+    if (maxEntries < 1) {
+      throw ArgumentError.value(maxEntries, 'maxEntries', 'must be >= 1');
+    }
+    if (maxBytes < 1) {
+      throw ArgumentError.value(maxBytes, 'maxBytes', 'must be >= 1');
+    }
+    final l = lifetime;
+    if (l != null && l <= Duration.zero) {
+      throw ArgumentError.value(l, 'lifetime', 'must be positive');
+    }
+  }
+}
+
+/// A session derived from an incoming prekey message, not kept yet, and the
+/// one-time prekey it used ([SignalProtocolService._deriveReceivedSession]).
+class _ReceivedSession {
+  _ReceivedSession(this.session, this.oneTimePreKeyId);
+
+  final DoubleRatchetSession session;
+  final int? oneTimePreKeyId;
 }
 
 /// Result of [SignalProtocolService._trialDecrypt] — the session that
@@ -2247,6 +2608,11 @@ class _TrialDecryptResult {
 // Exceptions
 // =============================================================================
 
+/// [SignalProtocolException.code] of a transient identity-store failure (the
+/// store could not be read or written): nothing was decided about the peer.
+/// Retry later; do not acknowledge, record or report the message.
+const String identityStoreTransientCode = 'IDENTITY_STORE_TRANSIENT';
+
 class SignalProtocolException implements Exception {
   final String message;
   final String? code;
@@ -2259,9 +2625,26 @@ class SignalProtocolException implements Exception {
 }
 
 /// A prekey message whose base key already made a session, and that session
-/// cannot open it: a replay, or a copy after the ratchet moved on. The caller
-/// drops the message — no new session, no reset, no receipt.
+/// cannot open it: a replay, or a copy after the ratchet moved on. Never a new
+/// session, a reset or a receipt.
+///
+/// [alreadySeen]: this exact message was opened (or reported) under its base
+/// key before — a plain copy, dropped silently. Otherwise it is a message
+/// nobody read: the caller may show it as lost (once — it is remembered now,
+/// so the next copy is `alreadySeen: true`).
 class DuplicatePreKeyMessageException extends SignalProtocolException {
-  const DuplicatePreKeyMessageException()
+  const DuplicatePreKeyMessageException({required this.alreadySeen})
       : super('Duplicate prekey message', code: 'DUPLICATE_PREKEY');
+
+  /// True for a plain copy of a message seen under the base key before.
+  final bool alreadySeen;
+}
+
+/// A Double Ratchet or prekey message that does not parse (not UTF-8 JSON, a
+/// field missing or of the wrong type, bad hex, a wrong key length, a counter
+/// out of range, an invalid X3DH key). Nothing moved. It says nothing about
+/// its claimed sender: treat it as unattributed.
+class MalformedMessageException extends SignalProtocolException {
+  const MalformedMessageException(super.message)
+      : super(code: 'MALFORMED_MESSAGE');
 }

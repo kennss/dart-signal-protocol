@@ -1,15 +1,17 @@
 name: dart_signal_protocol
 description: Pure Dart implementation of the Signal Protocol (X3DH + Double Ratchet + Sender Key) with zero native dependencies.
-version: 0.5.0
+version: 0.6.0
 homepage: https://github.com/kennss/dart-signal-protocol
 repository: https://github.com/kennss/dart-signal-protocol
 issue_tracker: https://github.com/kennss/dart-signal-protocol/issues
 
 environment:
-  # Isolate.run() requires Dart 2.19+; we target 3.0+ to match existing tests.
-  sdk: ">=3.0.0 <4.0.0"
+  # package:crypto 3.0.7+ requires Dart 3.4.
+  sdk: ">=3.4.0 <4.0.0"
 
 dependencies:
+  # SHA-256 / HMAC-SHA256 (dart-lang team); HKDF is built over it in lib/src/hkdf.dart.
+  crypto: ^3.0.7
   pinenacl: ^0.6.0
 
 dev_dependencies:

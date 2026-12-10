@@ -3,7 +3,12 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-11-10
-/// @lastUpdated 2026-12-09 (decryptMessage takes certifiedIdentityKey — the sealed flow passes the
+/// @lastUpdated 2026-12-10 (0.6.0: the sealed flow on envelope v3 — seal(sender:) / unseal(receiver:,
+///              expectedContext:) with the services' sealing identities, the consumed record over a store; a
+///              malformed prekey header is a MalformedMessageException, an identity mismatch a typed
+///              IDENTITY_NOT_CERTIFIED (was StateError); identityPrivateKey is gone — the lost-store
+///              case restores the identity from the key pair the party generated). Earlier 2026-12-09 (decryptMessage
+///              takes certifiedIdentityKey — the sealed flow passes the
 ///              certificate's key and marks the envelope consumed; the OPK fail-loud case runs a new X3DH, since a
 ///              re-send of a known base key is now a duplicate). Earlier 2026-11-23 (bindings mandatory: every peer is a bound TestParty — the sender is
 ///              verified from the binding embedded in its PreKey messages, not from a server-supplied
@@ -264,14 +269,15 @@ void main() {
       expect(
         () => bob.signal
             .resolveSealedMessageType(m['ciphertext'] as Uint8List, other),
-        throwsA(isA<StateError>()
-            .having((e) => e.message, 'message', 'Sealed message rejected')),
+        throwsA(isA<SignalProtocolException>()
+            .having((e) => e.code, 'code', 'IDENTITY_NOT_CERTIFIED')),
       );
       // Length mismatch is rejected the same way.
       expect(
         () => bob.signal.resolveSealedMessageType(
             m['ciphertext'] as Uint8List, Uint8List(16)),
-        throwsStateError,
+        throwsA(isA<SignalProtocolException>()
+            .having((e) => e.code, 'code', 'IDENTITY_NOT_CERTIFIED')),
       );
     });
 
@@ -287,7 +293,9 @@ void main() {
       );
     });
 
-    test('non-JSON / partial headers degrade to 1; malformed prekey hex throws',
+    test(
+        'non-JSON / partial headers degrade to 1; malformed prekey hex is a '
+        'MalformedMessageException',
         () {
       final key = alice.identityKey;
       final b = bob.signal;
@@ -306,7 +314,7 @@ void main() {
             Uint8List.fromList(
                 utf8.encode('{"identityKey":"zz","ephemeralKey":"00"}')),
             key),
-        throwsFormatException,
+        throwsA(isA<MalformedMessageException>()),
       );
     });
 
@@ -314,20 +322,26 @@ void main() {
         () async {
       final serverKey = ed.SigningKey.generate();
       final serverVerify = Uint8List.fromList(serverKey.verifyKey.toList());
-      final sealer = SealedSenderService(trustedServerKeys: [serverVerify]);
-      final unsealer = SealedSenderService(trustedServerKeys: [serverVerify]);
+      final sealer = SealedSenderService(
+          trustedServerKeys: [serverVerify],
+          consumedStore: InMemoryConsumedEnvelopeStore());
+      final unsealer = SealedSenderService(
+          trustedServerKeys: [serverVerify],
+          consumedStore: InMemoryConsumedEnvelopeStore());
 
       final m = await _send(alice, bob, 'hello new contact');
       final envelope = sealer.seal(
         recipientIdentityPubKey: bob.identityKey,
+        sender: alice.signal.sealingIdentity!,
         drCiphertext: m['ciphertext'] as Uint8List,
         certificate: testSenderCertificate(serverKey, alice),
         messageContext: sealedType1to1,
       );
+      expect(await unsealer.isConsumed(envelope), isFalse);
       final unsealed = unsealer.unseal(
-        myIdentityPrivateKey: bob.signal.identityPrivateKey!,
-        myIdentityPublicKey: bob.identityKey,
+        receiver: bob.signal.sealingIdentity!,
         sealedEnvelope: envelope,
+        expectedContext: sealedType1to1,
       );
 
       // The transport carries no messageType; recover it from the ciphertext.
@@ -337,7 +351,8 @@ void main() {
       // The certificate names the sender and its device; the embedded
       // binding is verified against both before any prekey is used.
       // The certificate's identity key is the certified one: only sessions
-      // with it are tried. The envelope is consumed once the decrypt worked.
+      // with it are tried. The envelope is recorded consumed once the
+      // decrypt worked; the caller then drops a redelivery before unseal.
       final pt = await bob.signal.decryptMessage(
         senderId: unsealed.senderSnowchatId,
         deviceId: unsealed.senderDeviceId,
@@ -346,16 +361,9 @@ void main() {
         certifiedIdentityKey: unsealed.senderIdentityKey,
         envelopeDeviceId: unsealed.senderDeviceId,
       );
-      unsealer.markConsumed(unsealed);
+      await unsealer.markConsumed(unsealed);
       expect(utf8.decode(pt), 'hello new contact');
-      expect(
-        () => unsealer.unseal(
-          myIdentityPrivateKey: bob.signal.identityPrivateKey!,
-          myIdentityPublicKey: bob.identityKey,
-          sealedEnvelope: envelope,
-        ),
-        throwsStateError,
-      );
+      expect(await unsealer.isConsumed(envelope), isTrue);
     });
   });
 
@@ -382,7 +390,7 @@ void main() {
 
       // Bob lost his store but kept his identity (e.g. restore from seed).
       final bobAfterLoss = SignalProtocolService(identityStore: bob.store)
-        ..setIdentityKeyPair(bob.identityKey, bob.signal.identityPrivateKey!);
+        ..setIdentityKeyPair(bob.identityKey, bob.identityPrivateKey);
       expect(bobAfterLoss.signedPreKeyPublicKey(advertised['keyId'] as int),
           isNull,
           reason: 'caller must re-arm (generate + persist + re-advertise)');
