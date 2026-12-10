@@ -166,6 +166,8 @@ try {
 
 **Status.** Residual; part of the external audit's side-channel scope.
 
+**Plan.** A primitive-backend interface: the pure-Dart backend (pinenacl, `package:crypto`) stays the default; a libsodium backend — the same NaCl primitives, byte-identical on the wire, keys in guarded native memory and wiped with `sodium_memzero` — is offered for production use, and both run side by side in differential tests. To be completed before the external audit.
+
 ### R-4 — Key-compromise impersonation and the sender-chosen timestamp
 
 **Description.** (a) The static layer is keyed by `DH(IK_S, IK_R)`: whoever holds the **recipient's** identity private key can compute it for any sender and so make envelopes that open at that recipient in any sender's name (given a certificate of that sender, which is not secret) — inherent to a DH-authenticated design, as in Signal's sealed sender. (b) The certificate's expiry is judged at the server's receive time clamped to [envelope timestamp - skew, now] (F-20); the timestamp itself is chosen by the sender. A sender holding an expired certificate can date an envelope back within its window, and a front service that also rewrites the receive time can then get it accepted; the clamp bounds what a rewritten receive time alone can buy to the skew.
