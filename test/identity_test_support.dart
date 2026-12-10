@@ -6,7 +6,8 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-11-10
-/// @lastUpdated 2026-11-23 (testSenderCertificate(): a server-signed certificate for a party)
+/// @lastUpdated 2026-12-09 (TestParty.create() takes a clock for the service's timers)
+///              Earlier 2026-11-23 (testSenderCertificate(): a server-signed certificate for a party).
 ///              Earlier 2026-11-10
 ///
 /// @functions
@@ -64,13 +65,14 @@ class TestParty {
     required int seedByte,
     required String deviceId,
     int opkCount = 3,
+    DateTime Function()? clock,
   }) async {
     final seed = Uint8List.fromList(List.filled(32, seedByte));
     final accountKey = ed.SigningKey(seed: seed);
     final accountPub = Uint8List.fromList(accountKey.verifyKey.toList());
     final peerId = const SnowChatIdScheme().deriveId(accountPub);
     final store = InMemoryVerifiedIdentityStore();
-    final signal = SignalProtocolService(identityStore: store);
+    final signal = SignalProtocolService(identityStore: store, clock: clock);
     await signal.generateIdentityKeyPair();
     await signal.generateSignedPreKey(1);
     final opks = await signal.generateOneTimePreKeys(1, opkCount);

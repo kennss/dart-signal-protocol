@@ -7,7 +7,8 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-11-23
-/// @lastUpdated 2026-11-23
+/// @lastUpdated 2026-12-09 (decryptMessage takes certifiedIdentityKey — null here: these flows model a
+///              transport that authenticates no identity key). Earlier 2026-11-23
 ///
 /// @functions
 ///  - main(): send-side and receive-side mandatory tests
@@ -96,6 +97,7 @@ void main() {
 
       await expectLater(
         bob.signal.decryptMessage(
+          certifiedIdentityKey: null,
           senderId: alice.peerId,
           deviceId: _devA,
           ciphertext: enc['ciphertext'] as Uint8List,
@@ -127,6 +129,7 @@ void main() {
           deviceId: _devB,
           plaintext: Uint8List.fromList(utf8.encode('with proof')));
       final pt = await bob.signal.decryptMessage(
+        certifiedIdentityKey: null,
         senderId: alice.peerId,
         deviceId: _devA,
         ciphertext: enc['ciphertext'] as Uint8List,

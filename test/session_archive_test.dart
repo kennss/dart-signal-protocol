@@ -7,7 +7,8 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-11-23
-/// @lastUpdated 2026-11-23
+/// @lastUpdated 2026-12-09 (decryptMessage takes certifiedIdentityKey — null here: these flows model a
+///              transport that authenticates no identity key). Earlier 2026-11-23
 ///
 /// @functions
 ///  - main(): the cases above.
@@ -59,6 +60,7 @@ void main() {
     Map<String, dynamic> message,
   ) async => utf8.decode(
     await at.signal.decryptMessage(
+      certifiedIdentityKey: null,
       senderId: from.peerId,
       deviceId: from.deviceId,
       ciphertext: message['ciphertext'] as Uint8List,

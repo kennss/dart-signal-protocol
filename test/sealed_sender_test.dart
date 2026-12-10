@@ -3,13 +3,15 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-04-10
-/// @lastUpdated 2026-11-23 (English-only comments; library directive; analyzer clean). Earlier 2026-04-10
+/// @lastUpdated 2026-12-09 (replay: an envelope counts as consumed once markConsumed ran; one whose
+///              inner decrypt failed opens again). Earlier 2026-11-23 (English-only comments; library
+///              directive; analyzer clean). Earlier 2026-04-10
 ///
 /// @functions
 ///  - Seal -> unseal round-trip
 ///  - Sender identity recovered correctly after unseal
 ///  - Wrong recipient key -> decryption fails
-///  - Replay detection (same envelope twice -> rejected)
+///  - Replay detection (same envelope twice -> rejected once consumed; not consumed -> opens again)
 ///  - Timestamp window check (old message -> rejected)
 ///  - Padding minimum 512 bytes
 ///  - Version byte check (unknown version -> rejected)
@@ -213,12 +215,12 @@ void main() {
         messageContext: sealedType1to1,
       );
 
-      // First unseal succeeds
-      recipientService.unseal(
+      // First unseal succeeds; the caller decrypted the inner ciphertext.
+      recipientService.markConsumed(recipientService.unseal(
         myIdentityPrivateKey: recipientIK.privateKey,
         myIdentityPublicKey: recipientIK.publicKey,
         sealedEnvelope: sealed,
-      );
+      ));
 
       // Second unseal (replay) should fail
       expect(
@@ -229,6 +231,28 @@ void main() {
         ),
         throwsStateError,
       );
+    });
+
+    test('an envelope never marked consumed opens again (a retry after a '
+        'failed inner decrypt)', () {
+      final cert = _createTestCert(serverKey: serverSigningKey);
+      final sealed = senderService.seal(
+        recipientIdentityPubKey: recipientIK.publicKey,
+        drCiphertext: Uint8List.fromList([4, 5, 6]),
+        certificate: cert,
+        messageContext: sealedType1to1,
+      );
+      UnsealedMessage open() => recipientService.unseal(
+            myIdentityPrivateKey: recipientIK.privateKey,
+            myIdentityPublicKey: recipientIK.publicKey,
+            sealedEnvelope: sealed,
+          );
+
+      open(); // inner decrypt failed: not marked consumed
+      final again = open();
+      expect(again.drCiphertext, [4, 5, 6]);
+      recipientService.markConsumed(again);
+      expect(open, throwsStateError);
     });
 
     test('unknown version byte rejected', () {

@@ -7,7 +7,7 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-11-23
-/// @lastUpdated 2026-11-23
+/// @lastUpdated 2026-12-09 (replay: an envelope counts as consumed once markConsumed ran)
 ///
 /// @functions
 ///  - main(): the cases above
@@ -93,9 +93,10 @@ void main() {
     expect(() => open(spliced), rejected());
   });
 
-  test('the same envelope delivered twice opens once', () {
+  test('the same envelope delivered twice opens once — once it was consumed',
+      () {
     final s = service();
-    open(envelope, by: s);
+    s.markConsumed(open(envelope, by: s));
     expect(() => open(envelope, by: s), rejected());
   });
 

@@ -27,6 +27,7 @@ All audits to date have been **internal**. No external third-party firm audit ha
 
 | Date | Scope | Performed by | Result |
 |------|-------|--------------|--------|
+| 2026-12-09 | 0.5.0 backport review (library vs. the SnowChat reference after 2026-11-23, its 2026-11-30 security review) | Internal (AI-assisted) | Backported: prekey replays refused by base key (an OPK-less first message could be replayed into a new session), sessions tried only for the certified sender identity, retirement of superseded signed-prekey private keys, no plaintext session-store load (a file that did not decrypt was read as plaintext JSON on the first load of a process), Sealed Sender replay cache filled only after the inner decrypt. Found during the port and fixed before release: a replay checked against a known base key could leave the live session advanced by one DH ratchet step (the rollback landed in a copy of the session list). |
 | 2026-11-23 | 0.4.0 backport review (library vs. the SnowChat reference after 2026-11-10) | Internal (AI-assisted) | Found that the signed-prekey signature, the sender certificate and Sender Key messages were verified with plain TweetNaCl (accepting S ≥ L and small-order keys) while the reference refuses both — fixed with `verifyEd25519Strict`. Backported: mandatory bindings (TOFU first-contact substitution closed), pinned Sealed Sender keys (SnowChat SC-06), Sender Key v4 (context binding, signed header, one read per key), removal of the plaintext retry log. |
 | 2026-11-10 | Identity Binding v1 (design + implementation review, SnowChat B-2) | Internal (AI-assisted, multi-pass) | Server key-substitution (SC-02) closed for bound peers; review findings (signing-oracle prefix, canonical S, small-order account keys, epoch floor, legacy-Ed weakness, notice-once, non-consuming pre-admission, strict parsing) resolved before release. |
 | 2026-04-22 | Full protocol + service layer (Claude Opus 4.7 reconnaissance pass) | Internal (AI-assisted) | C-1, H-1, H-2, M-3, M-4 — resolved at service layer in v0.2.0-alpha.1 backport. C-2 documented as open limitation. |
@@ -48,9 +49,9 @@ These MUST hold at all times. Violations are security bugs:
 4. **DH shared secrets zeroed after HKDF**: `dhResult.fillRange(0, len, 0x00)` after key derivation.
 5. **Domain separation**: Each protocol uses unique info strings / signature labels (`SnowChat_X3DH_4DH` / `SnowChat_X3DH_5DH`, `SnowChat_Ratchet`, `SnowChat_SealedSender_v1`, `0xFF ‖ SnowChat_IdentityBinding_v1`, `0xFE ‖ SnowChat_GV2_Msg_v1`).
 6. **Certificate verified before inner payload processed**: Sealed Sender unseal rejects forged certificates before DR decrypt.
-7. **Replay protection (in-memory)**: `EK_seal` dedup cache (10K entries) checked before DH computation.
+7. **Replay protection (in-memory)**: `EK_seal` dedup cache (10K entries) checked before DH computation; an envelope is recorded by `markConsumed` once its inner ciphertext decrypted, never by `unseal` itself.
 8. **Fail-closed on a missing or bad signed-prekey signature**: `createSession` refuses a bundle without the Ed25519 identity key or whose signed prekey does not verify (strictly), before identity admission or X3DH.
-9. **Plaintext session-store fallback refused**: `saveSessionStore` skips the write if no encryption key is installed (rather than write identity + ratchet material in the clear).
+9. **No plaintext session store, either way**: `saveSessionStore` skips the write if no encryption key is installed (rather than write identity + ratchet material in the clear), and `loadSessionStore` loads nothing without a key and refuses a file that does not decrypt under it — a plaintext store is never read.
 10. **Identity admission before key material is used, always**: an identity store is required; bundles are admitted before X3DH; PreKey messages are admitted before any signed / one-time prekey is read or consumed. A peer without a valid binding is refused (`bindingRequired` / `downgrade`) and nothing is recorded for it — there is no TOFU path.
 11. **Binding verification is fail-closed and never throws**: account key 32 B, canonical, not small-order; account key derives the peer id (constant time); canonical signature scalar (S < L); lowercase-UUID device id; 0xFF-prefixed fixed-length message, so no UTF-8 string signer can produce a valid binding.
 12. **Latch never decreases and survives `remove()`**: a peer that once proved a binding can never be accepted unbound again; an epoch below the latch (or the same epoch for different keys) is rejected.
@@ -59,6 +60,9 @@ These MUST hold at all times. Violations are security bugs:
 15. **Sealed Sender keys come from the build**: `SealedSenderService` verifies certificates only against the `trustedServerKeys` it was constructed with (non-empty, strict keys, copied); the library never accepts a key from the network.
 16. **Sender Key messages are bound and read once**: the v4 signature covers the caller's 32-byte binding, the version, chain id and iteration, and the ciphertext; a message key is dropped once it has read its message; a failed read changes no stored key.
 17. **No plaintext at rest in the session store**: the store holds key material and ratchet state only (the 0.3.x retry log of sent plaintexts is removed).
+18. **Certified identity only**: given a `certifiedIdentityKey`, `decryptMessage` tries only sessions whose recorded remote identity key equals it (constant time; active, archived and retained), and refuses a prekey message whose X3DH identity differs before identity admission or any prekey is touched.
+19. **A base key makes one session**: a prekey message whose base key already made a session (within 48 h of it) is opened by that state only; one it cannot open is a `DuplicatePreKeyMessageException` and changes no state — no new session, and the live session is restored when the attempt fails.
+20. **Superseded signed prekeys die**: the private key of a signed prekey superseded by an accepted newer one is deleted by `retireSignedPreKeys` 30 days later, and leaves the store on the next save.
 
 ---
 
@@ -103,7 +107,17 @@ try {
 
 **Mitigation.** The caller should still deduplicate on a stable content identifier that survives process restart. Recommended: a unique index on `(sender_id, sent_timestamp, conversation_id)` in durable storage. `sender_id` comes from the Sealed Sender certificate (server-signed, tamper-proof); `sent_timestamp` comes from the inner plaintext; both are stable under replay.
 
-**Status.** Not fixed in this release. Tracked as roadmap item "Persistent Sealed Sender replay cache".
+**Since 0.5.0.** A replayed **prekey** message is refused by its base key for 48 h, and the base keys persist in the session store — so the restart window no longer lets a replayed first message (above all one without a one-time prekey) make a new session. The Sealed Sender cache itself is filled by `markConsumed` after the inner decrypt (a failed decrypt leaves the envelope open for a retry).
+
+**Status.** The Sealed Sender cache is still in memory. Tracked as roadmap item "Persistent Sealed Sender replay cache".
+
+### R-1 — Prekey replay protection depends on the transport's freshness window and on `certifiedIdentityKey`
+
+**Description.** The base key of an incoming prekey message is kept for 48 h from the session it made. Past that, a replay of a first message without a one-time prekey derives a new session again. Sealed Sender bounds the window (envelope timestamp within 24 h of now, either direction: at most 48 h after first arrival). Separately, the certified-identity check (invariant 18) only runs when the caller passes `certifiedIdentityKey`.
+
+**Mitigation.** Use Sealed Sender, or refuse prekey messages older than 48 h in your transport. Pass the certificate's `senderIdentityKey` on every sealed message; `null` is only for a transport that authenticates no identity key (the argument is required, so it is never left out by accident).
+
+**Status.** Caller contract, documented in README `§ Known Risks #2a`.
 
 ### M-3 — Identity Binding v1 depends on the account key and on the caller's latch persistence
 
@@ -161,7 +175,8 @@ try {
 
 | Version | Supported |
 |---------|-----------|
-| 0.4.x | Yes — current |
+| 0.5.x | Yes — current |
+| 0.4.x | Security fixes only (wire-compatible with 0.5.x) |
 | 0.3.x | Security fixes only (not interoperable with 0.4.x for groups — Sender Key v4 — and refused by 0.4.x peers when it publishes no binding) |
 | 0.2.x | No (cannot establish new sessions with 0.3.x+ — X3DH info change) |
 | 0.1.x | No |

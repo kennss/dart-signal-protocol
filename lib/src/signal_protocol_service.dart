@@ -3,7 +3,17 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-03-29
-/// @lastUpdated 2026-11-23 (backport SnowChat f137f43 / Part 3 E: no Sender Key manager, SKDM tracker,
+/// @lastUpdated 2026-12-09 (backport SnowChat 3d744a8 / 3f53704 — the 2026-11-30 audit: decryptMessage() takes
+///              certifiedIdentityKey (required, nullable): when the transport authenticates the sender's identity key
+///              (the Sealed Sender certificate) only sessions established with it are tried and a prekey message
+///              whose X3DH identity differs is refused; a session made from an incoming prekey message records the
+///              sender's base key and only that state may open a later prekey message with the same base key — it is
+///              kept 48 h from its creation through LRU eviction, the archive cap and the archive TTL, and what it
+///              cannot open throws DuplicatePreKeyMessageException (a replayed OPK-less first message never makes a
+///              new session); markSignedPreKeyAccepted() / retireSignedPreKeys() delete the private key of a
+///              superseded signed prekey 30 days on; archiveAllSessions(); the session store is never read as
+///              plaintext — no key, no load; a store that does not decrypt is refused (no migration branch,
+///              isStoreEncrypted / markStoreEncrypted removed); an injectable clock). Earlier 2026-11-23 (backport SnowChat f137f43 / Part 3 E: no Sender Key manager, SKDM tracker,
 ///              group encrypt/decrypt or message send log here — SenderKeyManager is standalone and the
 ///              caller persists it; the session store no longer writes `senderKeys` /
 ///              `messageSendLog` and ignores them on load. Backport SnowChat 3df0cc5 / 0aa549b — bindings mandatory, legacy TOFU
@@ -27,6 +37,9 @@
 ///  - SignalProtocolService.deleteSession(): Delete a session
 ///  - SignalProtocolService.archiveSession(): Archive a session (temporary retention instead of delete, 1h TTL)
 ///  - SignalProtocolService.archiveSessionsOf(): Archive the sessions with every device of a peer
+///  - SignalProtocolService.archiveAllSessions(): Archive the sessions with every peer
+///  - SignalProtocolService.markSignedPreKeyAccepted(): Record that the server accepted a signed prekey (supersedes the others)
+///  - SignalProtocolService.retireSignedPreKeys(): Delete the private keys of signed prekeys superseded more than 30 days ago
 ///  - SignalProtocolService.encryptMessage(): Double Ratchet message encryption (keeps emitting PreKey/type-2 until the peer replies)
 ///  - SignalProtocolService.decryptMessage(): Double Ratchet decryption — trial-decrypt + archived-session fallback; retires pending-PreKey state on inbound success
 ///  - SignalProtocolService.resolveSealedMessageType(): Recover Signal messageType from an unsealed DR ciphertext + Sealed Sender Step 9 identity cross-check
@@ -35,6 +48,7 @@
 ///  - SignalProtocolService.setLocalIdentityBinding(): install our binding for type-2 embedding
 ///  - SignalProtocolService.enforceBoundSessions(): purge sessions not matching a bound peer IK
 ///  - SignalProtocolException: Signal Protocol exception class
+///  - DuplicatePreKeyMessageException: a prekey message whose base key already made a session and that session cannot open it
 library;
 
 import 'dart:async';
@@ -48,6 +62,7 @@ import 'package:pinenacl/ed25519.dart' as ed;
 import 'package:pinenacl/x25519.dart' as nacl_api;
 
 import 'double_ratchet.dart';
+import 'hkdf.dart' show sha256;
 import 'identity_admission.dart';
 import 'identity_binding.dart';
 import 'identity_binding_exception.dart';
@@ -116,6 +131,164 @@ class SignalProtocolService {
   /// Maximum time an archived session is kept before purge (1 hour).
   static const Duration _archiveTtl = Duration(hours: 1);
 
+  // ---------------------------------------------------------------------------
+  // Base keys of incoming prekey messages (replay protection)
+  // ---------------------------------------------------------------------------
+
+  /// How long the state made from an incoming prekey message is kept, from
+  /// its creation. Sealed Sender accepts an envelope whose timestamp is within
+  /// 24 h of now in either direction, so an envelope dated ahead passes for up
+  /// to 48 h after it first arrived. A transport with a wider freshness window
+  /// must refuse prekey messages older than this retention itself.
+  static const Duration _baseKeyRetention = Duration(hours: 48);
+
+  /// Per-peer cap on retained states (storage guard only). Past it the oldest
+  /// keeps just its base-key hash until its retention ends — that base key's
+  /// prekey messages are then dropped as duplicates.
+  static const int _maxRetainedBaseKeyStates = 64;
+
+  /// "recipientId:deviceId" → the base keys of incoming prekey messages that
+  /// made a session, newest last. While its session is active or archived the
+  /// entry is only the hash; once the session leaves both (LRU eviction,
+  /// archive cap or archive TTL) its state moves here, so nothing within the
+  /// retention can be dropped and a replay can never make a new session.
+  final Map<String, List<_RetainedBaseKey>> _retainedBaseKeys = {};
+
+  /// Time source of the archive TTL, the base-key retention and the
+  /// signed-prekey timers (injected by tests).
+  final DateTime Function() _clock;
+
+  DateTime _now() => _clock();
+
+  static String _baseKeyHash(Uint8List baseKey) => _bytesToHex(sha256(baseKey));
+
+  /// Record the base key of a session just made from an incoming prekey message.
+  void _recordBaseKey(String sessionKey, DoubleRatchetSession session) {
+    final baseKey = session.remoteBaseKey;
+    if (baseKey == null) return;
+    final list = _retainedBaseKeys.putIfAbsent(sessionKey, () => []);
+    list.add(_RetainedBaseKey(hash: _baseKeyHash(baseKey), createdAt: _now()));
+    _purgeExpiredBaseKeys();
+  }
+
+  /// A session is leaving the active list or the archive: inside its base
+  /// key's retention, its state is kept here.
+  void _retainLeaving(String sessionKey, Map<String, dynamic> sessionJson) {
+    final hex = sessionJson['remoteBaseKey'];
+    if (hex is! String) return;
+    final hash = _baseKeyHash(_hexToBytes(hex));
+    final entry = _retainedBaseKeys[sessionKey]
+        ?.where((e) => e.hash == hash)
+        .firstOrNull;
+    if (entry == null || entry.expired(_baseKeyRetention, _now())) return;
+    entry.sessionJson = Map<String, dynamic>.from(sessionJson);
+    final kept = _retainedBaseKeys[sessionKey]!
+        .where((e) => e.sessionJson != null)
+        .toList();
+    for (var i = 0; i < kept.length - _maxRetainedBaseKeyStates; i++) {
+      kept[i].sessionJson = null;
+    }
+  }
+
+  void _purgeExpiredBaseKeys() {
+    final now = _now();
+    final empty = <String>[];
+    for (final entry in _retainedBaseKeys.entries) {
+      entry.value.removeWhere((e) => e.expired(_baseKeyRetention, now));
+      if (entry.value.isEmpty) empty.add(entry.key);
+    }
+    for (final key in empty) {
+      _retainedBaseKeys.remove(key);
+    }
+  }
+
+  /// The prekey message with base key [baseKey] arrived again (or for the
+  /// first time after its state was made): only that state may open it.
+  /// Returns the plaintext, or throws [DuplicatePreKeyMessageException] —
+  /// never a new session. Null when no state was ever made from this base
+  /// key within the retention (the caller goes on as usual).
+  ///
+  /// Not "was this key used already": the Double Ratchet knows one receiving
+  /// chain plus skipped keys, so a replay after the ratchet moved on looks
+  /// like any other decrypt failure. And not "base keys seen" alone: the
+  /// initiator keeps sending prekey messages with the same base key until it
+  /// hears back, so a receiver that lost the state would drop every honest
+  /// retransmission for good.
+  Uint8List? _decryptWithBaseKeyState(
+    String sessionKey,
+    Uint8List baseKey,
+    EncryptedMessage encrypted,
+    Uint8List? certifiedIdentityKey,
+  ) {
+    final hash = _baseKeyHash(baseKey);
+    final now = _now();
+    final entry = _retainedBaseKeys[sessionKey]
+        ?.where((e) => e.hash == hash && !e.expired(_baseKeyRetention, now))
+        .firstOrNull;
+    if (entry == null) return null;
+    bool same(Uint8List? k) => k != null && _baseKeyHash(k) == hash;
+
+    // Active: the state itself, with snapshot / restore on failure.
+    final active = _sessions[sessionKey];
+    if (active != null) {
+      final i = active.indexWhere((s) => same(s.remoteBaseKey));
+      if (i >= 0) {
+        // _trialDecrypt restores a failed attempt in the list it is given:
+        // give it a one-element list and put that element back, so a replay
+        // that advanced a DH ratchet step before the AEAD check failed leaves
+        // the live session as it was.
+        final probe = [active[i]];
+        final result = _trialDecrypt(probe, encrypted, certifiedIdentityKey);
+        active[i] = probe.single;
+        if (result != null) {
+          _markMostRecentlyUsed(sessionKey, result.session);
+          return result.plaintext;
+        }
+        throw const DuplicatePreKeyMessageException();
+      }
+    }
+    // Archived (a fresh copy is decrypted; the entry changes only on success).
+    final archived = _archivedSessions[sessionKey];
+    if (archived != null) {
+      for (var i = archived.length - 1; i >= 0; i--) {
+        final hex = archived[i].sessionJson['remoteBaseKey'];
+        if (hex is! String || _baseKeyHash(_hexToBytes(hex)) != hash) continue;
+        final session = DoubleRatchetSession.fromJson(archived[i].sessionJson);
+        if (!_sessionIsCertified(session, certifiedIdentityKey)) {
+          throw const DuplicatePreKeyMessageException();
+        }
+        try {
+          final plaintext = session.decrypt(encrypted);
+          archived[i] = _ArchivedSessionEntry(
+            sessionJson: session.toJson(),
+            archivedAt: archived[i].archivedAt,
+          );
+          _archiveDecryptDirty = true;
+          return plaintext;
+        } catch (_) {
+          throw const DuplicatePreKeyMessageException();
+        }
+      }
+    }
+    // Retained here after it left both.
+    final json = entry.sessionJson;
+    if (json != null) {
+      final session = DoubleRatchetSession.fromJson(json);
+      if (!_sessionIsCertified(session, certifiedIdentityKey)) {
+        throw const DuplicatePreKeyMessageException();
+      }
+      try {
+        final plaintext = session.decrypt(encrypted);
+        entry.sessionJson = session.toJson();
+        _archiveDecryptDirty = true;
+        return plaintext;
+      } catch (_) {
+        throw const DuplicatePreKeyMessageException();
+      }
+    }
+    throw const DuplicatePreKeyMessageException();
+  }
+
   /// Archive all sessions for [recipientId]:[deviceId] instead of deleting.
   /// The archived sessions are kept for [_archiveTtl] to decrypt in-flight
   /// messages that were encrypted under the old ratchet state.
@@ -131,7 +304,7 @@ class SignalProtocolService {
       return;
     }
 
-    final now = DateTime.now();
+    final now = _now();
     final archived = _archivedSessions.putIfAbsent(sessionKey, () => []);
     for (final session in activeSessions) {
       archived.add(_ArchivedSessionEntry(
@@ -142,6 +315,10 @@ class SignalProtocolService {
     // Per-peer cap: keep only the 5 most recent entries
     const maxArchivedPerPeer = 5;
     if (archived.length > maxArchivedPerPeer) {
+      for (final dropped
+          in archived.sublist(0, archived.length - maxArchivedPerPeer)) {
+        _retainLeaving(sessionKey, dropped.sessionJson);
+      }
       archived.removeRange(0, archived.length - maxArchivedPerPeer);
     }
 
@@ -172,9 +349,14 @@ class SignalProtocolService {
   /// Purge archived sessions older than [_archiveTtl].
   /// Called on archive, on load, and can be called periodically.
   void _cleanupExpiredArchives() {
-    final now = DateTime.now();
+    final now = _now();
     final expiredKeys = <String>[];
     for (final entry in _archivedSessions.entries) {
+      for (final a in entry.value) {
+        if (now.difference(a.archivedAt) > _archiveTtl) {
+          _retainLeaving(entry.key, a.sessionJson);
+        }
+      }
       entry.value.removeWhere(
         (a) => now.difference(a.archivedAt) > _archiveTtl,
       );
@@ -194,10 +376,12 @@ class SignalProtocolService {
   /// Try decrypting [encrypted] using archived sessions for [sessionKey].
   /// Uses snapshot/restore to avoid corrupting archived session state on
   /// failed attempts. Returns the plaintext on success, null if no archived
-  /// session could decrypt.
+  /// session could decrypt. With a [certifiedIdentityKey], only sessions
+  /// established with that identity are tried.
   Uint8List? _tryDecryptFromArchive(
     String sessionKey,
     EncryptedMessage encrypted,
+    Uint8List? certifiedIdentityKey,
   ) {
     final archived = _archivedSessions[sessionKey];
     if (archived == null || archived.isEmpty) return null;
@@ -206,6 +390,7 @@ class SignalProtocolService {
       final entry = archived[i];
       try {
         final session = DoubleRatchetSession.fromJson(entry.sessionJson);
+        if (!_sessionIsCertified(session, certifiedIdentityKey)) continue;
         final plaintext = session.decrypt(encrypted);
         // Success — update the archived entry's session state (ratchet advanced)
         archived[i] = _ArchivedSessionEntry(
@@ -213,7 +398,7 @@ class SignalProtocolService {
           archivedAt: entry.archivedAt,
         );
         debugPrint('[SignalProtocolService] Decrypted using archived session '
-            'for ${_maskSessionKey(sessionKey)} (archived ${DateTime.now().difference(entry.archivedAt).inSeconds}s ago)');
+            'for ${_maskSessionKey(sessionKey)} (archived ${_now().difference(entry.archivedAt).inSeconds}s ago)');
         return plaintext;
       } catch (_) {
         // This archived session couldn't decrypt — try next
@@ -287,6 +472,7 @@ class SignalProtocolService {
   void clearAllSessions() {
     _sessions.clear();
     _archivedSessions.clear();
+    _retainedBaseKeys.clear();
     // Do NOT clear _signedPreKeys and _oneTimePreKeys — they are needed
     // by _receiveSession() to process incoming prekey messages.
     debugPrint('[SignalProtocolService] All sessions cleared (prekeys kept)');
@@ -303,7 +489,9 @@ class SignalProtocolService {
     final list = _sessions.putIfAbsent(sessionKey, () => []);
     list.add(session);
     while (list.length > _maxSessionsPerPeer) {
-      list.removeAt(0); // LRU eviction (oldest at front)
+      // LRU eviction (oldest at front); a state made from an incoming prekey
+      // message stays retained for its base key's window.
+      _retainLeaving(sessionKey, list.removeAt(0).toJson());
     }
   }
 
@@ -594,12 +782,17 @@ class SignalProtocolService {
   /// (see class-level docstring).
   ///
   /// Returns [_TrialDecryptResult] on success or null if no session worked.
+  /// With a [certifiedIdentityKey], a session established with another
+  /// identity is never tried — its ratchet does not move for a message it
+  /// must not open.
   _TrialDecryptResult? _trialDecrypt(
     List<DoubleRatchetSession> sessions,
     EncryptedMessage encrypted,
+    Uint8List? certifiedIdentityKey,
   ) {
     for (var i = sessions.length - 1; i >= 0; i--) {
       final session = sessions[i];
+      if (!_sessionIsCertified(session, certifiedIdentityKey)) continue;
       final snapshot = session.toJson();
       try {
         final plaintext = session.decrypt(encrypted);
@@ -612,6 +805,22 @@ class SignalProtocolService {
       }
     }
     return null;
+  }
+
+  /// Whether [session] may open a message whose sender identity the transport
+  /// authenticated as [certifiedIdentityKey]: its remote X25519 identity key
+  /// equals it (constant time). A session without a stored remote identity
+  /// key never qualifies. Null — the transport authenticates no identity key
+  /// — leaves every session eligible.
+  static bool _sessionIsCertified(
+    DoubleRatchetSession session,
+    Uint8List? certifiedIdentityKey,
+  ) {
+    if (certifiedIdentityKey == null) return true;
+    final ik = session.remoteIdentityKey;
+    return ik != null &&
+        ik.length == certifiedIdentityKey.length &&
+        _constantTimeBytesEqual(ik, certifiedIdentityKey);
   }
 
   /// Generate Ed25519 signing key ONLY if missing. Does NOT touch _identityKeyPair.
@@ -631,6 +840,66 @@ class SignalProtocolService {
 
   /// Generated signed prekeys (private keys kept for session establishment).
   final Map<int, SignedPreKey> _signedPreKeys = {};
+
+  /// When the server accepted each signed prekey, and when a later one was
+  /// accepted. The private key of a superseded signed prekey is deleted
+  /// [_spkRetireAfter] after that. Without it every old private key stays,
+  /// and a recorded first message without a one-time prekey plus a later
+  /// device extraction would open.
+  final Map<int, int> _spkAcceptedAtMs = {};
+  final Map<int, int> _spkSupersededAtMs = {};
+  static const Duration _spkRetireAfter = Duration(days: 30);
+
+  /// The server accepted signed prekey [keyId] at [at] (call it once the
+  /// upload succeeded, then save the store): every other signed prekey not
+  /// yet superseded is superseded now, and [keyId] itself is current.
+  void markSignedPreKeyAccepted(int keyId, DateTime at) {
+    final ms = at.millisecondsSinceEpoch;
+    _spkAcceptedAtMs[keyId] = ms;
+    _spkSupersededAtMs.remove(keyId);
+    for (final id in _signedPreKeys.keys) {
+      if (id != keyId) _spkSupersededAtMs.putIfAbsent(id, () => ms);
+    }
+  }
+
+  /// When the newest accepted signed prekey was accepted (null: none
+  /// recorded). Callers rotate the signed prekey when this is older than
+  /// their rotation period (SnowChat: 7 days).
+  DateTime? get lastSignedPreKeyAcceptedAt {
+    if (_spkAcceptedAtMs.isEmpty) return null;
+    return DateTime.fromMillisecondsSinceEpoch(
+        _spkAcceptedAtMs.values.reduce(max));
+  }
+
+  /// Delete the private keys of signed prekeys superseded more than
+  /// [_spkRetireAfter] before [now]. Returns how many went; the caller saves
+  /// the store.
+  int retireSignedPreKeys(DateTime now) {
+    final cutoff = now.subtract(_spkRetireAfter).millisecondsSinceEpoch;
+    final retired = [
+      for (final e in _spkSupersededAtMs.entries)
+        if (e.value < cutoff) e.key,
+    ];
+    for (final id in retired) {
+      _signedPreKeys.remove(id);
+      _spkSupersededAtMs.remove(id);
+      _spkAcceptedAtMs.remove(id);
+    }
+    return retired.length;
+  }
+
+  /// Archive the sessions with every peer (see [archiveSession]) — for when
+  /// this device learns that its peers may hold sessions it no longer matches.
+  /// Returns how many peer devices had sessions.
+  Future<int> archiveAllSessions() async {
+    final keys = _sessions.keys.toList();
+    for (final key in keys) {
+      final i = key.lastIndexOf(':');
+      if (i <= 0) continue;
+      await archiveSession(key.substring(0, i), key.substring(i + 1));
+    }
+    return keys.length;
+  }
 
   /// Generated one-time prekeys (private keys kept for session establishment).
   final Map<int, OneTimePreKey> _oneTimePreKeys = {};
@@ -668,10 +937,14 @@ class SignalProtocolService {
 
   /// [identityStore] must be a persistent [VerifiedIdentityStore] in
   /// production (records AND latches); [InMemoryVerifiedIdentityStore] is
-  /// for tests and tools only.
+  /// for tests and tools only. [clock] is the time source of the archive TTL,
+  /// the base-key retention and the signed-prekey timers (default
+  /// [DateTime.now]; tests move it).
   SignalProtocolService({
     required VerifiedIdentityStore identityStore,
-  }) : _identityStore = identityStore;
+    DateTime Function()? clock,
+  })  : _identityStore = identityStore,
+        _clock = clock ?? DateTime.now;
 
   /// The Identity Binding v1 store.
   VerifiedIdentityStore get identityStore => _identityStore;
@@ -968,7 +1241,9 @@ class SignalProtocolService {
       sharedSecret,
       spk.privateKey,
       spk.publicKey,
-    )..remoteIdentityKey = Uint8List.fromList(remoteIdentityKey);
+    )
+      ..remoteIdentityKey = Uint8List.fromList(remoteIdentityKey)
+      ..remoteBaseKey = Uint8List.fromList(remoteEphemeralKey);
 
     // Append to multi-session list. Existing sessions (e.g. from a prior
     // outgoing X3DH) are KEPT — they're needed to decrypt in-flight messages
@@ -1117,12 +1392,29 @@ class SignalProtocolService {
   /// For a bound sender, sessions whose remote IK differs from the bound IK
   /// are purged before any trial decrypt, including archived ones.
   ///
+  /// [certifiedIdentityKey] is the X25519 identity key the transport
+  /// authenticated for the sender — with Sealed Sender, the certificate's
+  /// `senderIdentityKey` (pass it on every sealed message). When given, only
+  /// sessions established with that identity are tried (active, archived and
+  /// retained), and a prekey message whose X3DH identity differs is refused
+  /// before anything else. It is required so that leaving it out is a
+  /// decision: pass `null` only for a transport that authenticates no
+  /// identity key.
+  ///
+  /// Replays: a session made from an incoming prekey message records the
+  /// sender's base key. A later prekey message with the same base key is
+  /// opened by that state only — whether it is active, archived or retained
+  /// (48 h from its creation) — and one it cannot open throws
+  /// [DuplicatePreKeyMessageException]. Drop such a message: make no
+  /// session, send no reset and no receipt.
+  ///
   /// IMPORTANT: Never log the returned plaintext.
   Future<Uint8List> decryptMessage({
     required String senderId,
     required String deviceId,
     required Uint8List ciphertext,
     required int messageType,
+    required Uint8List? certifiedIdentityKey,
     String? envelopeDeviceId,
     Future<RemoteIdentityDirectory?> Function()? identityDirectoryLookup,
   }) async {
@@ -1146,6 +1438,19 @@ class SignalProtocolService {
         );
       }
 
+      // The X3DH initiator is the identity the transport certified (Sealed
+      // Sender Step 9, enforced here as well as by resolveSealedMessageType).
+      if (certifiedIdentityKey != null &&
+          (parsed.identityKey.length != certifiedIdentityKey.length ||
+              !_constantTimeBytesEqual(
+                  parsed.identityKey, certifiedIdentityKey))) {
+        throw SignalProtocolException(
+          'Pre-key message identity is not the certified sender identity '
+          '(${_maskSessionKey(sessionKey)})',
+          code: 'IDENTITY_NOT_CERTIFIED',
+        );
+      }
+
       // Identity Binding v1: offline admission first (embedded binding). A
       // null result means "binding-less sender, not latched" — resolved with
       // the directory lookup only if no existing session decrypts the
@@ -1163,9 +1468,17 @@ class SignalProtocolService {
         await enforceBoundSessions(senderId);
       }
 
+      // A state was already made from this base key — only it may open the
+      // message; anything it cannot open is a duplicate (a replay, or a copy
+      // after the ratchet moved on) and is dropped.
+      final byBaseKey = _decryptWithBaseKeyState(sessionKey,
+          parsed.ephemeralKey, parsed.encryptedMessage, certifiedIdentityKey);
+      if (byBaseKey != null) return byBaseKey;
+
       final existing = _sessions[sessionKey];
       if (existing != null && existing.isNotEmpty) {
-        final result = _trialDecrypt(existing, parsed.encryptedMessage);
+        final result = _trialDecrypt(
+            existing, parsed.encryptedMessage, certifiedIdentityKey);
         if (result != null) {
           _markMostRecentlyUsed(sessionKey, result.session);
           // Defensive prekey retire on the specific decrypting session only.
@@ -1216,8 +1529,8 @@ class SignalProtocolService {
       } on IdentityBindingInvalidException {
         rethrow;
       } catch (_) {
-        final archivedResult =
-            _tryDecryptFromArchive(sessionKey, parsed.encryptedMessage);
+        final archivedResult = _tryDecryptFromArchive(
+            sessionKey, parsed.encryptedMessage, certifiedIdentityKey);
         if (archivedResult != null) {
           _archiveDecryptDirty = true;
           return archivedResult;
@@ -1231,6 +1544,7 @@ class SignalProtocolService {
       try {
         final plaintext = newSession.decrypt(parsed.encryptedMessage);
         // newSession is already last (MRU). No need to mark.
+        _recordBaseKey(sessionKey, newSession);
         return plaintext;
       } catch (e) {
         // The newly derived session can't decrypt either — it's broken.
@@ -1239,8 +1553,8 @@ class SignalProtocolService {
         if (list.isEmpty) _sessions.remove(sessionKey);
 
         // Try archived sessions before giving up.
-        final archivedResult =
-            _tryDecryptFromArchive(sessionKey, parsed.encryptedMessage);
+        final archivedResult = _tryDecryptFromArchive(
+            sessionKey, parsed.encryptedMessage, certifiedIdentityKey);
         if (archivedResult != null) {
           _archiveDecryptDirty = true;
           return archivedResult;
@@ -1278,7 +1592,7 @@ class SignalProtocolService {
 
     // Trial decrypt across all active sessions (MRU first).
     if (hasActive) {
-      final result = _trialDecrypt(list, encrypted);
+      final result = _trialDecrypt(list, encrypted, certifiedIdentityKey);
       if (result != null) {
         _markMostRecentlyUsed(sessionKey, result.session);
         // Persistent-PreKey PRIMARY retire point: decrypting an INBOUND
@@ -1297,7 +1611,8 @@ class SignalProtocolService {
     // Active sessions failed — try archived sessions as fallback. Handles
     // in-flight messages encrypted under a ratchet state that has since
     // been archived due to a session reset.
-    final archivedResult = _tryDecryptFromArchive(sessionKey, encrypted);
+    final archivedResult =
+        _tryDecryptFromArchive(sessionKey, encrypted, certifiedIdentityKey);
     if (archivedResult != null) {
       _archiveDecryptDirty = true;
       return archivedResult;
@@ -1364,6 +1679,17 @@ class SignalProtocolService {
       store['archivedSessions'] = archivedMap;
     }
 
+    // Base keys of incoming prekey messages (and the states retained for
+    // them) — a replay after a restart must still be refused.
+    _purgeExpiredBaseKeys();
+    final baseKeyMap = <String, dynamic>{};
+    for (final entry in _retainedBaseKeys.entries) {
+      baseKeyMap[entry.key] = entry.value.map((e) => e.toJson()).toList();
+    }
+    if (baseKeyMap.isNotEmpty) {
+      store['retainedBaseKeys'] = baseKeyMap;
+    }
+
     // Identity
     if (_identityKeyPair != null) {
       store['identityPublicKey'] = _bytesToHex(_identityKeyPair!.publicKey);
@@ -1388,6 +1714,16 @@ class SignalProtocolService {
       };
     }
     store['signedPreKeys'] = spkMap;
+
+    // When each signed prekey was accepted / superseded (retirement timers).
+    store['signedPreKeyMeta'] = {
+      for (final id in {..._spkAcceptedAtMs.keys, ..._spkSupersededAtMs.keys})
+        id.toString(): {
+          if (_spkAcceptedAtMs[id] != null) 'acceptedAt': _spkAcceptedAtMs[id],
+          if (_spkSupersededAtMs[id] != null)
+            'supersededAt': _spkSupersededAtMs[id],
+        },
+    };
 
     // One-time prekeys
     final opkMap = <String, dynamic>{};
@@ -1436,7 +1772,6 @@ class SignalProtocolService {
           await tmp.delete().catchError((_) => tmp);
           rethrow;
         }
-        _storeWasEncrypted = true;
         return true;
       } else {
         // Plaintext fallback is refused. The previous behaviour wrote plain
@@ -1458,64 +1793,47 @@ class SignalProtocolService {
   /// Should be derived from device-specific secure storage.
   Uint8List? _storeEncryptionKey;
 
-  /// Track whether the store was successfully encrypted/decrypted. Once
-  /// true, plaintext fallback is permanently disabled (tamper protection).
-  bool _storeWasEncrypted = false;
-
-  /// Whether the session store has been encrypted at least once.
-  bool get isStoreEncrypted => _storeWasEncrypted;
-
   /// Whether a store encryption key has been installed (does not require
   /// a successful save). Useful for short-circuiting setup flows once the
   /// key is in memory.
   bool get hasStoreEncryptionKey => _storeEncryptionKey != null;
-
-  /// Mark the store as encrypted (called from session manager with persisted flag).
-  void markStoreEncrypted() {
-    _storeWasEncrypted = true;
-  }
 
   void setStoreEncryptionKey(Uint8List key) {
     _storeEncryptionKey = key;
   }
 
   /// Load previously saved session state from [path].
+  ///
+  /// The store is never read as plaintext: without a store encryption key
+  /// nothing is loaded, and a file that does not decrypt under the key is
+  /// refused whole. (Before 0.5.0 a store that failed to decrypt was read as
+  /// plaintext JSON on the first load of a process — a file planted on disk
+  /// could install identity keys and sessions.)
   Future<void> loadSessionStore(String path) async {
     try {
       final file = File(path);
       if (!await file.exists()) return;
 
-      Map<String, dynamic> store;
-      if (_storeEncryptionKey != null) {
-        // Encrypted store: read bytes → decrypt with SecretBox → parse JSON
-        final rawData = await file.readAsBytes();
-        try {
-          final box = nacl_api.SecretBox(_storeEncryptionKey!);
-          const nonceLen = nacl_api.EncryptedMessage.nonceLength;
-          final decrypted = box.decrypt(nacl_api.EncryptedMessage(
-            nonce: rawData.sublist(0, nonceLen),
-            cipherText: rawData.sublist(nonceLen),
-          ));
-          store = jsonDecode(utf8.decode(decrypted)) as Map<String, dynamic>;
-          _storeWasEncrypted = true;
-        } catch (_) {
-          if (_storeWasEncrypted) {
-            // Store was previously encrypted — reject tampered/replaced file
-            debugPrint('[SignalProtocolService] Encrypted session store '
-                'decryption failed — refusing plaintext fallback '
-                '(tamper protection)');
-            return;
-          }
-          // One-time migration: read legacy plaintext store, will be
-          // encrypted on next save.
-          final content = await file.readAsString();
-          store = jsonDecode(content) as Map<String, dynamic>;
-          debugPrint('[SignalProtocolService] Migrating plaintext session '
-              'store to encrypted format');
-        }
-      } else {
-        final content = await file.readAsString();
-        store = jsonDecode(content) as Map<String, dynamic>;
+      final key = _storeEncryptionKey;
+      if (key == null) {
+        debugPrint('[SignalProtocolService] Session store not loaded — '
+            'no encryption key set');
+        return;
+      }
+      final Map<String, dynamic> store;
+      final rawData = await file.readAsBytes();
+      try {
+        final box = nacl_api.SecretBox(key);
+        const nonceLen = nacl_api.EncryptedMessage.nonceLength;
+        final decrypted = box.decrypt(nacl_api.EncryptedMessage(
+          nonce: rawData.sublist(0, nonceLen),
+          cipherText: rawData.sublist(nonceLen),
+        ));
+        store = jsonDecode(utf8.decode(decrypted)) as Map<String, dynamic>;
+      } catch (_) {
+        debugPrint('[SignalProtocolService] Session store does not decrypt '
+            'under the store key — refused');
+        return;
       }
 
       // Identity
@@ -1563,7 +1881,7 @@ class SignalProtocolService {
       _archivedSessions.clear();
       final archivedMap = store['archivedSessions'] as Map<String, dynamic>?;
       if (archivedMap != null) {
-        final now = DateTime.now();
+        final now = _now();
         for (final entry in archivedMap.entries) {
           final entryList = entry.value as List<dynamic>;
           final validEntries = <_ArchivedSessionEntry>[];
@@ -1592,6 +1910,21 @@ class SignalProtocolService {
         }
       }
 
+      // Base keys of incoming prekey messages (replay protection).
+      _retainedBaseKeys.clear();
+      final baseKeyMap = store['retainedBaseKeys'] as Map<String, dynamic>?;
+      if (baseKeyMap != null) {
+        for (final entry in baseKeyMap.entries) {
+          final list = [
+            for (final item in entry.value as List<dynamic>)
+              _RetainedBaseKey.fromJson(
+                  Map<String, dynamic>.from(item as Map)),
+          ];
+          if (list.isNotEmpty) _retainedBaseKeys[entry.key] = list;
+        }
+        _purgeExpiredBaseKeys();
+      }
+
       // Signed prekeys
       final spkMap = store['signedPreKeys'] as Map<String, dynamic>?;
       if (spkMap != null) {
@@ -1603,6 +1936,21 @@ class SignalProtocolService {
             publicKey: _hexToBytes(data['publicKey'] as String),
             signature: _hexToBytes(data['signature'] as String),
           );
+        }
+      }
+
+      // Signed-prekey retirement timers.
+      _spkAcceptedAtMs.clear();
+      _spkSupersededAtMs.clear();
+      final spkMeta = store['signedPreKeyMeta'] as Map<String, dynamic>?;
+      if (spkMeta != null) {
+        for (final entry in spkMeta.entries) {
+          final id = int.parse(entry.key);
+          final m = Map<String, dynamic>.from(entry.value as Map);
+          final accepted = m['acceptedAt'];
+          final superseded = m['supersededAt'];
+          if (accepted is int) _spkAcceptedAtMs[id] = accepted;
+          if (superseded is int) _spkSupersededAtMs[id] = superseded;
         }
       }
 
@@ -1849,6 +2197,43 @@ class _PreKeyMessageData {
   });
 }
 
+/// The base key of an incoming prekey message that made a session, kept for
+/// [SignalProtocolService._baseKeyRetention] from its creation. [sessionJson]
+/// holds the session's state once the session left the active list and the
+/// archive; null while it is still there, or when the per-peer cap reduced
+/// the entry to its hash.
+class _RetainedBaseKey {
+  _RetainedBaseKey({
+    required this.hash,
+    required this.createdAt,
+    this.sessionJson,
+  });
+
+  /// Hex SHA-256 of the base key.
+  final String hash;
+  final DateTime createdAt;
+  Map<String, dynamic>? sessionJson;
+
+  bool expired(Duration retention, DateTime now) =>
+      now.difference(createdAt) > retention;
+
+  Map<String, dynamic> toJson() => {
+        'hash': hash,
+        'createdAt': createdAt.millisecondsSinceEpoch,
+        if (sessionJson != null) 'sessionJson': sessionJson,
+      };
+
+  factory _RetainedBaseKey.fromJson(Map<String, dynamic> json) =>
+      _RetainedBaseKey(
+        hash: json['hash'] as String,
+        createdAt:
+            DateTime.fromMillisecondsSinceEpoch(json['createdAt'] as int),
+        sessionJson: json['sessionJson'] == null
+            ? null
+            : Map<String, dynamic>.from(json['sessionJson'] as Map),
+      );
+}
+
 /// Result of [SignalProtocolService._trialDecrypt] — the session that
 /// successfully decrypted plus the resulting plaintext. Caller is expected
 /// to call `_markMostRecentlyUsed` with the returned session.
@@ -1871,4 +2256,12 @@ class SignalProtocolException implements Exception {
 
   @override
   String toString() => 'SignalProtocolException($code): $message';
+}
+
+/// A prekey message whose base key already made a session, and that session
+/// cannot open it: a replay, or a copy after the ratchet moved on. The caller
+/// drops the message — no new session, no reset, no receipt.
+class DuplicatePreKeyMessageException extends SignalProtocolException {
+  const DuplicatePreKeyMessageException()
+      : super('Duplicate prekey message', code: 'DUPLICATE_PREKEY');
 }

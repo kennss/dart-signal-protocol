@@ -5,6 +5,94 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-09
+
+Fourth backport from the reference SnowChat deployment: what the app's copy
+of the crypto code gained between 2026-11-23 and 2026-12-09 — the fixes of
+its 2026-11-30 security review (SnowChat `3f53704`, `3d744a8`) and the
+Sealed Sender replay-cache change of 2026-12-09.
+
+**The wire format is unchanged: 0.5.0 interoperates with 0.4.x peers. The
+API is breaking — see "Migration from 0.4.x" below.**
+
+### Security
+
+- **A replayed prekey message never makes a new session.** A session made
+  from an incoming prekey message now records the sender's base key (its
+  X3DH ephemeral, `DoubleRatchetSession.remoteBaseKey`). A later prekey
+  message with the same base key is opened by that state only — whether it
+  is active, archived, or retained by the service for 48 h from its
+  creation through LRU eviction, the archive cap and the archive TTL — and
+  one it cannot open throws the new `DuplicatePreKeyMessageException`.
+  Before, a replayed first message without a one-time prekey (the X3DH is
+  then reproducible from the signed prekey alone) derived a fresh session
+  each time it arrived after the original had left the active list, and
+  the replay was accepted as a new message. The retained base keys persist
+  in the session store, so a restart does not reopen the window.
+- **A replay cannot corrupt the live session.** Found while porting the
+  check above: trying the state of a known base key went through
+  `_trialDecrypt` with a one-element copy of the session list, so the
+  rollback of a failed attempt landed in the copy. A replay that the
+  ratchet had moved past advanced a DH ratchet step on the live session
+  before the AEAD check failed, and the next honest message could not be
+  read. The state is now put back in place; a test replays a first message
+  after both sides ratcheted and keeps talking.
+- **`decryptMessage` takes `certifiedIdentityKey`** (required, nullable).
+  With Sealed Sender it is the certificate's `senderIdentityKey`: only
+  sessions established with that identity are tried (active, archived and
+  retained), so a session with another identity never moves its ratchet
+  for a message it must not open, and a prekey message whose X3DH identity
+  differs is refused (`IDENTITY_NOT_CERTIFIED`) before identity admission
+  or any prekey is touched. `null` is for a transport that authenticates
+  no identity key; it must be written out.
+- **The session store is never read as plaintext.** `loadSessionStore`
+  read the file as plaintext JSON when no store key was set, and also when
+  the file did not decrypt under the key on the first load of a process (a
+  one-time "migration" branch guarded only by an in-memory flag). A file
+  planted on disk could install identity keys and sessions. Now: no key, no
+  load; a file that does not decrypt is refused whole. `isStoreEncrypted`
+  and `markStoreEncrypted` are removed.
+- **Superseded signed prekeys are deleted.** `markSignedPreKeyAccepted`
+  records when the server accepted a signed prekey (the others are
+  superseded then) and `retireSignedPreKeys` deletes the private key of a
+  signed prekey superseded more than 30 days ago;
+  `lastSignedPreKeyAcceptedAt` tells the caller when to rotate. Without it
+  every old signed-prekey private key stayed in the store, and a recorded
+  first message without a one-time prekey plus a later device extraction
+  would open. The timers persist in the session store.
+- **Sealed Sender: an envelope is consumed only once its inner ciphertext
+  decrypted.** `unseal()` recorded the envelope in the replay cache at
+  once, so an inner decrypt that failed for a passing reason (a session
+  store not loaded yet) made every retry "Sealed message rejected" and the
+  message was lost. `unseal()` now only checks; the caller calls
+  `markConsumed(unsealed)` after the inner decrypt succeeded.
+  `UnsealedMessage` carries the envelope's `ekSeal`.
+
+### Added
+
+- `SignalProtocolService(clock:)` — the time source of the archive TTL, the
+  base-key retention and the signed-prekey timers (tests move it).
+- `SignalProtocolService.archiveAllSessions()`.
+
+### Migration from 0.4.x
+
+1. Pass `certifiedIdentityKey:` to every `decryptMessage` call —
+   `unsealed.senderIdentityKey` for a Sealed Sender message, `null` for a
+   transport that authenticates no identity key.
+2. Call `SealedSenderService.markConsumed(unsealed)` after the inner decrypt
+   succeeded. Without it the Sealed Sender replay cache stays empty (the
+   layers below still refuse replays: the ratchet, the base-key check and
+   Sender Key v4's one read per key).
+3. Treat `DuplicatePreKeyMessageException` as "drop": no new session, no
+   session reset, no receipt.
+4. After every accepted signed-prekey upload call
+   `markSignedPreKeyAccepted(keyId, now)`, then `retireSignedPreKeys(now)`
+   and save the store; rotate the signed prekey when
+   `lastSignedPreKeyAcceptedAt` is older than your period (SnowChat: 7 days).
+5. Remove `isStoreEncrypted` / `markStoreEncrypted`. A store must be
+   encrypted to load: install the store key before `loadSessionStore`; a
+   plaintext store from before 0.2.0 is no longer read.
+
 ## [0.4.1] - 2026-11-23
 
 ### License

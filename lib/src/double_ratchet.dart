@@ -3,7 +3,9 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-03-30
-/// @lastUpdated 2026-11-23 (remoteIdentityKey comment: a session without it is purged — no
+/// @lastUpdated 2026-12-09 (remoteBaseKey: the sender's X3DH base key on a session made from an incoming
+///              prekey message, persisted — the replay check of SignalProtocolService; backport SnowChat 3d744a8).
+///              Earlier 2026-11-23 (remoteIdentityKey comment: a session without it is purged — no
 ///              inference; English-only comments; library directive). Earlier 2026-11-10 (Identity Binding v1: sessions persist remoteIdentityKey — the peer X25519 identity key used in X3DH — so sessions can be checked against a peer's account-bound identity; header translated to English)
 ///
 /// @functions
@@ -418,6 +420,13 @@ class DoubleRatchetSession {
   /// by inference (Identity Binding v1).
   Uint8List? remoteIdentityKey;
 
+  /// On a session made from an incoming prekey message, the sender's X3DH
+  /// base key (its ephemeral). A later prekey message with the same base key
+  /// is handled by this session only — a replay never makes a new one
+  /// (SignalProtocolService). Absent on initiator sessions and on sessions
+  /// persisted before 0.5.0.
+  Uint8List? remoteBaseKey;
+
   Map<String, dynamic> toJson() => {
         'rootKey': _bytesToHex(rootKey),
         'sendingChainKey':
@@ -441,6 +450,7 @@ class DoubleRatchetSession {
           'preKeyOneTimePreKeyId': preKeyOneTimePreKeyId,
         if (remoteIdentityKey != null)
           'remoteIdentityKey': _bytesToHex(remoteIdentityKey!),
+        if (remoteBaseKey != null) 'remoteBaseKey': _bytesToHex(remoteBaseKey!),
       };
 
   /// Deserialize session state from a JSON map.
@@ -474,6 +484,9 @@ class DoubleRatchetSession {
       ..preKeyOneTimePreKeyId = json['preKeyOneTimePreKeyId'] as int?
       ..remoteIdentityKey = json['remoteIdentityKey'] != null
           ? _hexToBytes(json['remoteIdentityKey'] as String)
+          : null
+      ..remoteBaseKey = json['remoteBaseKey'] != null
+          ? _hexToBytes(json['remoteBaseKey'] as String)
           : null;
   }
 }

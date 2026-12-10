@@ -2,15 +2,15 @@
 
 > **A Pure Dart implementation of the Signal protocol family — X3DH, Double Ratchet, Sender Key and Sealed Sender — with one dependency and no native code.**
 
-[![Pub Version](https://img.shields.io/badge/pub-0.4.1-orange.svg)](#)
+[![Pub Version](https://img.shields.io/badge/pub-0.5.0-orange.svg)](#)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-iOS%20%7C%20Android%20%7C%20Desktop%20%7C%20Dart%20VM-blue.svg)](#)
 
 `dart_signal_protocol` delivers the **full Signal Protocol stack in Pure Dart**: X3DH key agreement, Double Ratchet messaging, Sender Key group encryption, and **Sealed Sender** (sender anonymity). No Platform Channels, no native binaries, no JNI/Swift bridges — one codebase that runs identically on iOS, Android, Desktop, and Dart VM targets.
 
-This library is the extracted cryptographic core of **[SnowChat](https://snowchat.calidalab.ai)**, an end-to-end encrypted messenger whose server keeps no social graph. SnowChat has been running the hardened service-layer version of this code in production. The public package (`0.4.0`) contains the backport of those hardenings — most recently **mandatory Identity Binding v1** (account-signed Signal identities that a malicious server cannot substitute; peers without one are refused, no TOFU fallback), **strict Ed25519** for every signature that decides trust, **pinned Sealed Sender server keys** and the **Sender Key wire format v4** — plus documentation of the residual risks. Please read [`§ Known Risks Before You Use`](#known-risks-before-you-use) before adopting, and [`§ Migrating from 0.3.x`](#migrating-from-03x) if you are upgrading.
+This library is the extracted cryptographic core of **[SnowChat](https://snowchat.calidalab.ai)**, an end-to-end encrypted messenger whose server keeps no social graph. SnowChat has been running the hardened service-layer version of this code in production. The public package (`0.5.0`) contains the backport of those hardenings — most recently **replayed prekey messages refused by base key**, **sessions tried only for the certified sender identity**, **retirement of superseded signed prekeys** and **a session store that is never read as plaintext** (0.5.0), after **mandatory Identity Binding v1** (account-signed Signal identities that a malicious server cannot substitute; peers without one are refused, no TOFU fallback), **strict Ed25519** for every signature that decides trust, **pinned Sealed Sender server keys** and the **Sender Key wire format v4** (0.4.0) — plus documentation of the residual risks. Please read [`§ Known Risks Before You Use`](#known-risks-before-you-use) before adopting, and [`§ Migrating from 0.4.x`](#migrating-from-04x) if you are upgrading.
 
-**One dependency. ~6,900 lines (with doc comments). Full Signal Protocol.**
+**One dependency. ~7,300 lines (with doc comments). Full Signal Protocol.**
 
 ---
 
@@ -59,15 +59,24 @@ try {
 
 The class-level docstring on `DoubleRatchetSession` carries this same warning.
 
-### 2. Sealed Sender replay cache is in-memory only
+### 2. Sealed Sender replay cache is in-memory only — and is filled by `markConsumed`
+
+`unseal()` only checks the replay cache; call `SealedSenderService.markConsumed(unsealed)` once the inner ciphertext decrypted (never after a failed decrypt, so a retry can open the envelope again). Without that call the cache stays empty.
 
 `SealedSenderService._ReplayCache` is a process-local `Map`. On app restart the cache is cleared; an attacker who captured a sealed envelope earlier can re-deliver it during the 24-hour timestamp window and the unseal will succeed. **Whether this produces user-visible impact depends on what you layer below the Sealed Sender stage:**
 
-- If the inner payload is a Double Ratchet ciphertext and the DR ratchet has advanced past that message number, DR rejects the replay (trial-decrypt rollback — see §1).
+- If the inner payload is a Double Ratchet ciphertext and the DR ratchet has advanced past that message number, DR rejects the replay (trial-decrypt rollback — see §1). A replayed **prekey** message is refused by its base key for 48 h, across restarts (see §2a).
 - If the inner payload is a Sender Key group ciphertext (wire format v4, since 0.4.0), a message key reads one message: the replay fails as `SenderKeyFailure.expired` — **as long as you persist the `SenderKeyManager` records together with the plaintext a read produced**. Deduplicate at the storage layer anyway (e.g. `UNIQUE(sender, message id, conversation)`).
 - If the inner payload is VoIP signalling, application-level state machines naturally reject stale signalling.
 
 A persistent replay cache (spanning process restart) is on the roadmap but **not** in this release.
+
+### 2a. Pass the certified identity key; drop duplicate prekey messages
+
+- **`certifiedIdentityKey`** (required argument of `decryptMessage`): with Sealed Sender, pass the certificate's `senderIdentityKey`. Only sessions established with that identity are tried, and a prekey message whose X3DH identity differs is refused before anything is touched. Pass `null` only when your transport authenticates no identity key.
+- **`DuplicatePreKeyMessageException`**: a prekey message whose base key already made a session, and that session cannot open it — a replay, or a copy after the ratchet moved on. Drop it: no new session, no reset, no receipt.
+- **Freshness window.** The service keeps the base key of every incoming prekey message for 48 h from the session it made. Sealed Sender refuses envelopes more than 24 h from now in either direction, so a replay always meets the base key. If your transport has no such window, refuse prekey messages older than 48 h yourself — past it a replay of a first message without a one-time prekey makes a new session again.
+- **Signed-prekey rotation.** After every accepted signed-prekey upload call `markSignedPreKeyAccepted(keyId, now)` and `retireSignedPreKeys(now)`, then save the store; rotate when `lastSignedPreKeyAcceptedAt` is older than your period. Superseded private keys are deleted 30 days after the next key was accepted.
 
 ### 3. Identity Binding v1 is **mandatory** — you must provide a persistent `VerifiedIdentityStore`
 
@@ -127,6 +136,16 @@ If you use this library as the cryptographic core of a non-SnowChat product, you
 2. A future version may accept these labels via a config object; that would be a **wire-breaking** change. Track the [`CHANGELOG`](CHANGELOG.md) before upgrading.
 
 ---
+
+## Migrating from 0.4.x
+
+0.5.0 keeps the 0.4.x wire format (peers interoperate) and breaks the API. Full list in the [`CHANGELOG`](CHANGELOG.md).
+
+1. **`decryptMessage(certifiedIdentityKey:)`** is required: `unsealed.senderIdentityKey` for a Sealed Sender message, `null` for a transport that authenticates no identity key.
+2. **`SealedSenderService.markConsumed(unsealed)`** after the inner decrypt succeeded — `unseal()` no longer records the envelope.
+3. **`DuplicatePreKeyMessageException`**: drop the message.
+4. **Signed prekeys**: `markSignedPreKeyAccepted` / `retireSignedPreKeys` / `lastSignedPreKeyAcceptedAt` (see §2a).
+5. **Session store**: `isStoreEncrypted` and `markStoreEncrypted` are removed; a store loads only when it decrypts under the store key — plaintext stores are never read.
 
 ## Migrating from 0.3.x
 
@@ -280,6 +299,9 @@ final plaintext = await bob.decryptMessage(
   deviceId: aliceDevice,
   ciphertext: enc['ciphertext'] as Uint8List,
   messageType: enc['messageType'] as int,
+  // This transport authenticates no identity key; with Sealed Sender pass
+  // the certificate's (see below).
+  certifiedIdentityKey: null,
   envelopeDeviceId: aliceDevice, // device named by your authenticated envelope
 );
 print(String.fromCharCodes(plaintext)); // "Hello, Bob!"
@@ -307,7 +329,8 @@ final envelope = sealed.seal(
 );
 
 // Bob: unseal, recover the Signal message type from the ciphertext itself,
-// and decrypt with the device the certificate names.
+// decrypt with the identity and device the certificate names, and mark the
+// envelope consumed once the decrypt worked.
 final opened = sealed.unseal(
   myIdentityPrivateKey: bob.identityPrivateKey!,
   myIdentityPublicKey: bob.identityPublicKey!,
@@ -319,8 +342,10 @@ final body = await bob.decryptMessage(
   deviceId: opened.senderDeviceId,
   ciphertext: opened.drCiphertext,
   messageType: type,
+  certifiedIdentityKey: opened.senderIdentityKey,
   envelopeDeviceId: opened.senderDeviceId,
 );
+sealed.markConsumed(opened);
 ```
 
 ### Group messaging (Sender Key v4)
@@ -374,7 +399,7 @@ lib/
     └── logger.dart                         # optional debug logging facade
 ```
 
-Total: ~6,900 lines of Dart code (including doc comments).
+Total: ~7,300 lines of Dart code (including doc comments).
 
 ---
 
@@ -428,7 +453,7 @@ The original SnowChat project provides storage, networking, identity-store and g
 |---|---|---|
 | **Language** | Pure Dart | Rust + bindings |
 | **Native dependencies** | None | JNI / Swift / Node bindings |
-| **Size** | ~6,900 lines of Dart (with doc comments) | A much larger Rust code base |
+| **Size** | ~7,300 lines of Dart (with doc comments) | A much larger Rust code base |
 | **External audit** | ❌ | ✅ multiple |
 | **Production users (direct consumption)** | 0 (alpha) | ~2 billion (via Signal) |
 | **Sealed Sender** | ✅ | ✅ |
@@ -501,6 +526,7 @@ This library is built on the shoulders of:
 - [x] Receive-first / Sealed Sender first-contact fixes backport (`0.3.0-alpha.1`) — **wire-breaking for new X3DH sessions with 0.2.x peers**
 - [x] Identity Binding v1 + Safety Number v2 (`0.3.0-alpha.1`) — `IdentityPinStore` deprecated
 - [x] Mandatory identity bindings, strict Ed25519, pinned Sealed Sender keys, Sender Key wire format v4 (`0.4.0`) — **wire- and API-breaking**, TOFU removed
+- [x] Prekey replays refused by base key, certified sender identity, signed-prekey retirement, no plaintext session store, Sealed Sender `markConsumed` (`0.5.0`) — **API-breaking**, wire-compatible with 0.4.x
 - [ ] Persistent Sealed Sender replay cache
 - [ ] Platform-agnostic session-store adapter (Flutter Web unblock)
 - [ ] Configurable HKDF info labels

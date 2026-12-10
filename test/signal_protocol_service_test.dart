@@ -3,7 +3,9 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-11-10
-/// @lastUpdated 2026-11-23 (bindings mandatory: every peer is a bound TestParty — the sender is
+/// @lastUpdated 2026-12-09 (decryptMessage takes certifiedIdentityKey — the sealed flow passes the
+///              certificate's key and marks the envelope consumed; the OPK fail-loud case runs a new X3DH, since a
+///              re-send of a known base key is now a duplicate). Earlier 2026-11-23 (bindings mandatory: every peer is a bound TestParty — the sender is
 ///              verified from the binding embedded in its PreKey messages, not from a server-supplied
 ///              Ed25519 key; no MessageSendLog — removed). Earlier 2026-11-10
 ///
@@ -68,6 +70,7 @@ Future<Map<String, dynamic>> _send(TestParty from, TestParty to, String text,
 Future<String> _recv(
     TestParty to, TestParty from, Map<String, dynamic> enc) async {
   final pt = await to.signal.decryptMessage(
+    certifiedIdentityKey: null,
     senderId: from.peerId,
     deviceId: from.deviceId,
     ciphertext: enc['ciphertext'] as Uint8List,
@@ -171,6 +174,10 @@ void main() {
       await _recv(bob, alice, m1);
       await bob.signal.deleteSession(alice.peerId, _devA); // nothing archived
 
+      // A NEW X3DH (new base key) that names the consumed one-time prekey. A
+      // re-send of m1's base key would be refused earlier, as a duplicate
+      // (prekey_replay_test.dart).
+      await _connect(alice, bob, withOpk: true);
       final m2 = await _send(alice, bob, 'second');
       await expectLater(
         _recv(bob, alice, m2),
@@ -329,14 +336,26 @@ void main() {
       expect(type, 2);
       // The certificate names the sender and its device; the embedded
       // binding is verified against both before any prekey is used.
+      // The certificate's identity key is the certified one: only sessions
+      // with it are tried. The envelope is consumed once the decrypt worked.
       final pt = await bob.signal.decryptMessage(
         senderId: unsealed.senderSnowchatId,
         deviceId: unsealed.senderDeviceId,
         ciphertext: unsealed.drCiphertext,
         messageType: type,
+        certifiedIdentityKey: unsealed.senderIdentityKey,
         envelopeDeviceId: unsealed.senderDeviceId,
       );
+      unsealer.markConsumed(unsealed);
       expect(utf8.decode(pt), 'hello new contact');
+      expect(
+        () => unsealer.unseal(
+          myIdentityPrivateKey: bob.signal.identityPrivateKey!,
+          myIdentityPublicKey: bob.identityKey,
+          sealedEnvelope: envelope,
+        ),
+        throwsStateError,
+      );
     });
   });
 

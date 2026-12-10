@@ -30,6 +30,16 @@ Unit and integration tests for every module:
   Double Ratchet sessions, refusals, session purge, Safety Number v2
 - `session_archive_test.dart` — `archiveSessionsOf`: one peer's sessions put
   aside, in-flight messages still open, other peers untouched
+- `prekey_replay_test.dart` — replays of prekey messages: duplicate while
+  active, after the ratchet moved on (the live session untouched), after LRU
+  eviction, the archive cap and TTL, a restart and `deleteSession`; an honest
+  re-send still opens; past the 48 h retention the base key is forgotten
+- `certified_identity_test.dart` — `decryptMessage(certifiedIdentityKey:)`:
+  a foreign identity is refused before any prekey is used and never moves a
+  session (active or archived)
+- `session_store_lifecycle_test.dart` — the store is never read as plaintext
+  (no key, wrong key, planted JSON); signed-prekey retirement and its timers
+  across save / load
 - `identity_binding_mandatory_test.dart` — a peer without a binding is refused
   on both paths and leaves nothing behind
 - `identity_test_support.dart` — shared helpers (not a test file)

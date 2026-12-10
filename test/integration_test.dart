@@ -3,7 +3,8 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-04-10
-/// @lastUpdated 2026-11-23 (bindings mandatory: the 1:1 flows run between bound TestParty
+/// @lastUpdated 2026-12-09 (decryptMessage takes certifiedIdentityKey — null here: these flows model a
+///              transport that authenticates no identity key). Earlier 2026-11-23 (bindings mandatory: the 1:1 flows run between bound TestParty
 ///              users — no senderIdentityKeyEd25519, no store-less service; Sender Key wire format v4:
 ///              the group flows use SenderKeyManager with a binding, and the mixed flow distributes
 ///              the 72-byte key over the 1:1 session; no group API on SignalProtocolService;
@@ -64,6 +65,7 @@ void main() {
       // -- Bob decrypts first message: Alice's embedded binding is verified
       // offline before any prekey is used, then the session is established.
       final dec1 = await bob.decryptMessage(
+        certifiedIdentityKey: null,
         senderId: aliceId,
         deviceId: _devA,
         ciphertext: enc1['ciphertext'] as Uint8List,
@@ -83,6 +85,7 @@ void main() {
       // Bob, so she keeps emitting PreKey (type-2) messages until Bob replies.
       expect(enc2['messageType'], 2);
       final dec2 = await bob.decryptMessage(
+        certifiedIdentityKey: null,
         senderId: aliceId,
         deviceId: _devA,
         ciphertext: enc2['ciphertext'] as Uint8List,
@@ -97,6 +100,7 @@ void main() {
         plaintext: Uint8List.fromList(utf8.encode('Bob reply 1')),
       );
       final dec3 = await alice.decryptMessage(
+        certifiedIdentityKey: null,
         senderId: bobId,
         deviceId: _devB,
         ciphertext: enc3['ciphertext'] as Uint8List,
@@ -115,6 +119,7 @@ void main() {
       );
       expect(enc4['messageType'], 1);
       final dec4 = await bob.decryptMessage(
+        certifiedIdentityKey: null,
         senderId: aliceId,
         deviceId: _devA,
         ciphertext: enc4['ciphertext'] as Uint8List,
@@ -129,6 +134,7 @@ void main() {
         plaintext: Uint8List.fromList(utf8.encode('Bob reply 2')),
       );
       final dec5 = await alice.decryptMessage(
+        certifiedIdentityKey: null,
         senderId: bobId,
         deviceId: _devB,
         ciphertext: enc5['ciphertext'] as Uint8List,
@@ -210,6 +216,7 @@ void main() {
         plaintext: skdm.serialize(),
       );
       final body = await bob.decryptMessage(
+        certifiedIdentityKey: null,
         senderId: aliceParty.peerId,
         deviceId: _devA,
         ciphertext: enc['ciphertext'] as Uint8List,
@@ -242,6 +249,7 @@ void main() {
         plaintext: Uint8List.fromList(utf8.encode('Still private')),
       );
       final dec1to1 = await bob.decryptMessage(
+        certifiedIdentityKey: null,
         senderId: aliceParty.peerId,
         deviceId: _devA,
         ciphertext: enc1to1['ciphertext'] as Uint8List,
@@ -274,6 +282,7 @@ void main() {
 
       expect(
         () => bob.decryptMessage(
+          certifiedIdentityKey: null,
           senderId: 'nobody',
           deviceId: 'device-1',
           ciphertext: Uint8List.fromList([1, 2, 3]),

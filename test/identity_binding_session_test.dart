@@ -18,7 +18,8 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-11-10
-/// @lastUpdated 2026-11-23 (backport SnowChat 3df0cc5 / 0aa549b: bindings always mandatory —
+/// @lastUpdated 2026-12-09 (decryptMessage takes certifiedIdentityKey — null here: these flows model a
+///              transport that authenticates no identity key). Earlier 2026-11-23 (backport SnowChat 3df0cc5 / 0aa549b: bindings always mandatory —
 ///              the legacy TOFU cases became refusals; promotionNotice -> keyChangeNotice; no
 ///              store-less backward-compatibility group; sessions without a remote IK are purged;
 ///              archiveSessionsOf is covered by session_archive_test). Earlier 2026-11-10
@@ -504,6 +505,7 @@ void main() {
       expect((json as Map)['identityBinding'], isNotNull);
       var lookups = 0;
       final pt = await bob.signal.decryptMessage(
+        certifiedIdentityKey: null,
         senderId: alice.peerId,
         deviceId: _devA,
         ciphertext: enc['ciphertext'] as Uint8List,
@@ -540,6 +542,7 @@ void main() {
         ..['identityKey'] = hexLower(mitm.identityKey);
       await expectLater(
         bob.signal.decryptMessage(
+          certifiedIdentityKey: null,
           senderId: alice.peerId,
           deviceId: _devA,
           ciphertext: _utf8(jsonEncode(tampered)),
@@ -550,6 +553,7 @@ void main() {
       );
       // The genuine message still decrypts -> Bob's OPK was not burned.
       final pt = await bob.signal.decryptMessage(
+        certifiedIdentityKey: null,
         senderId: alice.peerId,
         deviceId: _devA,
         ciphertext: enc['ciphertext'] as Uint8List,
@@ -564,6 +568,7 @@ void main() {
       final enc = await aliceFirstMessage('hello');
       await expectLater(
         bob.signal.decryptMessage(
+          certifiedIdentityKey: null,
           senderId: alice.peerId,
           deviceId: _devA,
           ciphertext: enc['ciphertext'] as Uint8List,
@@ -581,6 +586,7 @@ void main() {
       (json['identityBinding'] as Map)['epoch'] = 5000; // wrong type
       await expectLater(
         bob.signal.decryptMessage(
+          certifiedIdentityKey: null,
           senderId: alice.peerId,
           deviceId: _devA,
           ciphertext: _utf8(jsonEncode(json)),
@@ -599,6 +605,7 @@ void main() {
       var lookups = 0;
       await expectLater(
         bob.signal.decryptMessage(
+          certifiedIdentityKey: null,
           senderId: alice.peerId,
           deviceId: _devA,
           ciphertext: enc['ciphertext'] as Uint8List,
@@ -634,6 +641,7 @@ void main() {
       final enc = await aliceFirstMessage('unbound hi', embed: false);
       await expectLater(
         bob.signal.decryptMessage(
+          certifiedIdentityKey: null,
           senderId: alice.peerId,
           deviceId: _devA,
           ciphertext: enc['ciphertext'] as Uint8List,
@@ -648,6 +656,7 @@ void main() {
         'IK -> admitted through it', () async {
       final enc = await aliceFirstMessage('via directory', embed: false);
       final pt = await bob.signal.decryptMessage(
+        certifiedIdentityKey: null,
         senderId: alice.peerId,
         deviceId: _devA,
         ciphertext: enc['ciphertext'] as Uint8List,
@@ -678,6 +687,7 @@ void main() {
       final enc = await aliceFirstMessage('hi', embed: false);
       await expectLater(
         bob.signal.decryptMessage(
+          certifiedIdentityKey: null,
           senderId: alice.peerId,
           deviceId: _devA,
           ciphertext: enc['ciphertext'] as Uint8List,
@@ -694,6 +704,7 @@ void main() {
       final other = await TestParty.create(seedByte: 1, deviceId: _devA);
       await expectLater(
         bob.signal.decryptMessage(
+          certifiedIdentityKey: null,
           senderId: alice.peerId,
           deviceId: _devA,
           ciphertext: enc['ciphertext'] as Uint8List,
@@ -722,6 +733,7 @@ void main() {
       final enc = await aliceFirstMessage('hi', embed: false);
       await expectLater(
         bob.signal.decryptMessage(
+          certifiedIdentityKey: null,
           senderId: alice.peerId,
           deviceId: _devA,
           ciphertext: enc['ciphertext'] as Uint8List,
@@ -738,6 +750,7 @@ void main() {
       final enc = await aliceFirstMessage('ping');
       expect(
           utf8.decode(await bob.signal.decryptMessage(
+            certifiedIdentityKey: null,
             senderId: alice.peerId,
             deviceId: _devA,
             ciphertext: enc['ciphertext'] as Uint8List,
@@ -750,6 +763,7 @@ void main() {
       expect(reply['messageType'], 1);
       expect(
           utf8.decode(await alice.signal.decryptMessage(
+            certifiedIdentityKey: null,
             senderId: bob.peerId,
             deviceId: _devB,
             ciphertext: reply['ciphertext'] as Uint8List,
@@ -775,6 +789,7 @@ void main() {
       final first = await alice.signal.encryptMessage(
           recipientId: bob.peerId, deviceId: _devB, plaintext: _utf8('hi'));
       await bob.signal.decryptMessage(
+        certifiedIdentityKey: null,
         senderId: alice.peerId,
         deviceId: _devA,
         ciphertext: first['ciphertext'] as Uint8List,
@@ -785,6 +800,7 @@ void main() {
           recipientId: alice.peerId, deviceId: _devA, plaintext: _utf8(t));
       Future<String> aliceReads(Map<String, dynamic> m) async => utf8.decode(
           await alice.signal.decryptMessage(
+              certifiedIdentityKey: null,
               senderId: bob.peerId,
               deviceId: _devB,
               ciphertext: m['ciphertext'] as Uint8List,
