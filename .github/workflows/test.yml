@@ -17,3 +17,17 @@ jobs:
       - run: dart pub get
       - run: dart analyze
       - run: dart test
+
+  # The lower bounds in pubspec.yaml are a promise: the oldest SDK and the
+  # oldest runtime dependencies (crypto, pinenacl) allowed must pass the same
+  # tests, golden vectors included. Dev dependencies are left to the solver.
+  lower-bounds:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.4.0
+      - run: dart pub get
+      - run: dart pub downgrade crypto pinenacl
+      - run: dart test

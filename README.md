@@ -300,8 +300,10 @@ dependencies:
   dart_signal_protocol:
     git:
       url: https://github.com/kennss/dart-signal-protocol.git
-      ref: main
+      ref: v0.6.0
 ```
+
+Pin a release tag, not `main`: `main` moves. Your `pubspec.lock` records the commit the tag resolved to, so commit the lockfile of your app. Upgrade by changing the tag after reading the [`CHANGELOG`](CHANGELOG.md).
 
 pub.dev publication is deferred until after an external audit and the items tracked in [`§ Known Risks`](#known-risks-before-you-use) are addressed. See [`§ Status & roadmap`](#status--roadmap).
 
