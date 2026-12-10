@@ -271,4 +271,4 @@ Ordered by priority:
 2. **Platform-agnostic session-store adapter** — unblocks Flutter Web ([A-2](#a-2--signalprotocolservice-imports-dartio-flutter-web-builds-fail)).
 3. **Configurable HKDF info labels** — addresses [A-1](#a-1--hkdf-info-labels-hardcoded-to-snowchat_).
 4. **External third-party security audit** — scope TBD, pre-`1.0.0`; includes R-3.
-5. **pub.dev publication** — gated on (1)-(4).
+5. **`1.0.0`** — gated on (1)-(4). The package is on pub.dev since 0.6.0, published before the external audit; a 0.x minor version may break the wire format and the API.

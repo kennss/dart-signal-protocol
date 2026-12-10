@@ -293,21 +293,20 @@ Every other path to Signal Protocol in Flutter is painful:
 
 ## Installation
 
-> ⚠️ This package is not yet published to pub.dev. Add it as a Git dependency:
+```sh
+dart pub add dart_signal_protocol
+```
+
+or in `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  dart_signal_protocol:
-    git:
-      url: https://github.com/kennss/dart-signal-protocol.git
-      ref: v0.6.0
+  dart_signal_protocol: ^0.6.0
 ```
 
-Pin a release tag, not `main`: `main` moves. Your `pubspec.lock` records the commit the tag resolved to, so commit the lockfile of your app. Upgrade by changing the tag after reading the [`CHANGELOG`](CHANGELOG.md).
+Before `1.0.0` a minor version (0.6 → 0.7) may break the wire format and the API, so `^0.6.0` never moves you across one. Commit your app's `pubspec.lock`, and upgrade by changing the constraint after reading the [`CHANGELOG`](CHANGELOG.md).
 
-pub.dev publication is deferred until after an external audit and the items tracked in [`§ Known Risks`](#known-risks-before-you-use) are addressed. See [`§ Status & roadmap`](#status--roadmap).
-
----
+> ⚠️ Published before an external audit. Read [`§ Known Risks Before You Use`](#known-risks-before-you-use) and [`SECURITY.md`](SECURITY.md) first; `1.0.0` waits for the external audit (see [`§ Status & roadmap`](#status--roadmap)).
 
 ## Quick Start
 
@@ -610,7 +609,8 @@ This library is built on the shoulders of:
 - [ ] External third-party security audit
 - [ ] Unit test coverage > 80%
 - [ ] Wire format compatibility tests vs libsignal
-- [ ] pub.dev publication (`0.1.0-beta`)
+- [x] pub.dev publication (`0.6.0`)
+- [ ] `1.0.0` after the external audit
 - [ ] Stable `1.0.0` release
 
 There is no fixed timeline. Progress depends on community interest and contributor availability.
