@@ -219,17 +219,23 @@ try {
 
 **Description.** pinenacl 0.6.0 accumulates the signature scalar in an `Int32List(64)` (TweetNaCl keeps it as `i64`). In `_modL`, `16 * x[i] * L[k]` can exceed 2^31 before it is stored, so it wraps and the carry is taken from the wrapped value. Measured (2026-12-16): with the largest clamped scalar about 0.04% of signatures are wrong; for keys derived from a seed (how `SigningKey(seed: …)` and this library make them) none in 10,000,000 sampled, largest stored value 2^30.83. A wrong signature fails verification (pinenacl and `verifyEd25519Strict`) — the effect is a signature that does not verify, not a forgery. Whether a wrong S reveals anything about the scalar has not been assessed.
 
-**Fix.** A fork of pinenacl with the fix (computed in a local integer, exact floor division so it also holds under dart2js; correct signatures byte-identical): https://github.com/kennss/pinenacl-dart, tag `v0.6.0+calidalab.1`, commit `46eddc5916a4aa248f19276188503ea4228e593c`. Upstream has had no commits since 2024-08. pub.dev packages cannot depend on git, so this package still requires `pinenacl ^0.6.0`; an application can take the fix with:
+**Fix.** A fork of pinenacl with the fix (computed in a local integer; correct signatures byte-identical): https://github.com/kennss/pinenacl-dart, tag `v0.6.0+calidalab.2`, commit `7bc4e8864ceedd1171961c2f240d1e4c57b6a592` (also fixes R-10; the R-9 fix alone is `v0.6.0+calidalab.1`). Reported upstream: https://github.com/ilap/pinenacl-dart/issues/24. Upstream has had no commits since 2024-08. pub.dev packages cannot depend on git, so this package still requires `pinenacl ^0.6.0`; an application can take the fix with:
 
 ```yaml
 dependency_overrides:
   pinenacl:
     git:
       url: https://github.com/kennss/pinenacl-dart.git
-      ref: 46eddc5916a4aa248f19276188503ea4228e593c
+      ref: 7bc4e8864ceedd1171961c2f240d1e4c57b6a592
 ```
 
 The R-3 native backend removes the dependency on this code path.
+
+### R-10 — pinenacl's field-arithmetic carries and Salsa20 state are not constant-time under Flutter's arm64 AOT
+
+**Description.** Found in the machine code Flutter 3.47.9 builds for arm64 (Android and iOS, 2026-12-16). pinenacl 0.6.0 takes the carries of the Curve25519 field arithmetic (`_car25519`, `_M`) with `~/ 0x10000` on secret limbs; Dart's `~/` rounds toward zero, so the compiler emits a hardware `SDIV` on the secret value (35 of them; X25519, Ed25519 signing and key generation), and division latency can depend on its operands on many arm64 cores. `_core_salsa20` / `_core_hsalsa20` (XSalsa20-Poly1305) first put the key, nonce and constant words in a `List<int>` literal; on Android arm64 (compressed pointers, 31-bit Smi) each word >= 2^30 takes a branch and a heap allocation, so both depend on key bits. Values are correct either way. Whether the differences can be measured on a phone has not been assessed.
+
+**Fix.** The fork named in R-9, `v0.6.0+calidalab.2`: the carries are an arithmetic shift natively (floating-point division with floor under dart2js), the Salsa20 words go straight into an `Int32List(16)`. No `SDIV` on a secret value and no boxing remain in the AOT output; outputs are byte-identical to pinenacl 0.6.0 apart from the R-9 fix. Same `dependency_overrides` as R-9.
 
 ### A-2 — `SignalProtocolService` imports `dart:io`; Flutter Web builds fail
 
@@ -274,7 +280,7 @@ The R-3 native backend removes the dependency on this code path.
 
 | Library | Algorithms | Notes |
 |---------|-----------|-------|
-| `pinenacl ^0.6.0` | X25519, Ed25519, XSalsa20-Poly1305 | Pure Dart port of TweetNaCl. Ed25519 signing has a known overflow for large scalars (R-9) — fixed in the fork named there. |
+| `pinenacl ^0.6.0` | X25519, Ed25519, XSalsa20-Poly1305 | Pure Dart port of TweetNaCl. Ed25519 signing has a known overflow for large scalars (R-9), and the field-arithmetic carries and the Salsa20 state are not constant-time under Flutter's arm64 AOT (R-10) — both fixed in the fork named in R-9. |
 | `crypto ^3.0.7` | SHA-256, HMAC-SHA256 | dart-lang team (since 0.6.0; HKDF is built over it here). Brings `typed_data`. |
 
 ---

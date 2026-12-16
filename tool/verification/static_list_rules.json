@@ -45,7 +45,17 @@
       "cat": "compare",
       "operand": "public",
       "verdict": "problem",
-      "why": "crypto_verify_64 compares only the first 32 of its 64 bytes (_vn(..., 32)). Neither dart-signal-protocol nor the app calls it; pinenacl itself does not either."
+      "why": "crypto_verify_64 compares only the first 32 of its 64 bytes (_vn(..., 32)). Neither dart-signal-protocol nor the app calls it; pinenacl itself does not either.",
+      "code": ", 32\\)"
+    },
+    {
+      "id": "verify64",
+      "fn": "_crypto_verify_64",
+      "cat": "compare",
+      "code": ", 64\\)",
+      "operand": "public",
+      "verdict": "safe",
+      "why": "Fixed in 0.6.0+calidalab.2: _vn(..., 64) compares all 64 bytes (test/verify64_test.dart fails on calidalab.1 at byte 32)."
     },
     {
       "id": "vn",
@@ -87,8 +97,8 @@
       ],
       "cat": "list",
       "operand": "secret",
-      "verdict": "check",
-      "why": "Int32List.fromList([j0, ..., j15]) first builds a growable List<int> of the 32-bit key / nonce / constant words. On compressed-pointer arm64 builds (Flutter) a Smi holds 31 bits, so words >= 2^30 are boxed and the number of allocations depends on key bits 30-31. Step 2: does AOT keep the literal and box?"
+      "verdict": "problem",
+      "why": "Int32List.fromList([j0, ..., j15]) first builds a growable List<int> of the 32-bit key / nonce / constant words. Step 2, Flutter arm64 AOT: on Android (compressed pointers, 31-bit Smi) each of the 16 words is boxed only when it does not fit a Smi (cmp x, x, asr #1; b.eq over AllocateMint), so a branch and a heap allocation depend on key bits 30-31; iOS keeps 63-bit Smis and does not box. Fixed in 0.6.0+calidalab.2 (stored straight into Int32List(16))."
     },
     {
       "id": "salsa-shift",
@@ -171,12 +181,26 @@
       "why": "Branches on the outcome of the constant-time tag check (Poly1305 -> _crypto_verify_16 -> _vn); the outcome (accept / reject) is public. SecretBox.decrypt adds no other comparison."
     },
     {
+      "id": "floor-shift",
+      "fn": [
+        "_floor16",
+        "_floor8"
+      ],
+      "cat": [
+        "div",
+        "shift"
+      ],
+      "operand": "secret",
+      "verdict": "safe",
+      "why": "Carry helpers of 0.6.0+calidalab.2 (_car25519, _M_off, _modL). Native: an arithmetic shift; Flutter arm64 AOT (Android ELF and iOS assembly) inlines them as asr, and no sdiv remains in _M_off, _pack25519 or _modL. Web (_intsAreJsNumbers, a constant): floating-point division and floor, exact for |v| < 2^53. Outputs byte-identical to calidalab.1 on the VM (240,000 outputs) and under dart2js."
+    },
+    {
       "id": "car-div",
       "fn": "_car25519",
       "cat": "div",
       "operand": "secret",
-      "verdict": "check",
-      "why": "~/ 0x10000 on a secret limb (TweetNaCl-js: Math.floor, C: >> 16). Value: the carry chain keeps the field element exact for any rounding; ~/ only moves the remainder into (-2^16, 2^16), which the later carries and _pack25519 absorb (RFC 7748 1M iterations, 100k sign round trips). Timing: whether arm64 AOT emits shifts or SDIV for a constant power-of-two divisor is step 2 (§3.1)."
+      "verdict": "problem",
+      "why": "~/ 0x10000 on a secret limb (TweetNaCl-js: Math.floor, C: >> 16). Value: exact (RFC 7748 1M iterations, 100k sign round trips). Step 2, Flutter arm64 AOT (Android and iOS): compiled to SDIV on the secret value, whose latency can depend on the operand. Fixed in 0.6.0+calidalab.2 (_floor16: asr natively)."
     },
     {
       "id": "car-store",
@@ -192,8 +216,8 @@
       "fn": "_M_off",
       "cat": "div",
       "operand": "secret",
-      "verdict": "check",
-      "why": "Same as car-div: 32 carries (two passes) of ~/ 0x10000 on secret 64-bit accumulators."
+      "verdict": "problem",
+      "why": "Same as car-div: 32 carries (two passes) of ~/ 0x10000 on secret 64-bit accumulators; step 2 found 32 SDIV in _M_off and 3 in _pack25519 (inlined _car25519). Fixed in 0.6.0+calidalab.2."
     },
     {
       "id": "mul-store",
@@ -412,8 +436,8 @@
       "code": "_modLCarryBias",
       "operand": "secret",
       "max": "",
-      "verdict": "check",
-      "why": "The fork's fix computes the row value v in a local int and the carry as floor((v + 128) / 256) with an exact positive bias, so the value is right on the VM and on the web (1M model inputs, 20/20 repro, RFC 8032, dart2js). Timing: ~/ 256 on a secret value — step 2 checks that arm64 AOT emits a shift, not SDIV."
+      "verdict": "problem",
+      "why": "The calidalab.1 fix computes the row value v in a local int and the carry as floor((v + 128) / 256) with an exact positive bias, so the value is right on the VM and on the web. Step 2, Flutter arm64 AOT: the ~/ 256 compiled to SDIV on the secret value. Fixed in 0.6.0+calidalab.2 (_floor8: asr natively)."
     },
     {
       "id": "modl-fixed-store",
