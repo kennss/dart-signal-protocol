@@ -215,6 +215,22 @@ try {
 
 **Status.** Known gap. Planned under the Cryptographic Implementation Policy. Whether the pure-Dart default backend can take part in post-quantum sessions is decided at that time.
 
+### R-9 — pinenacl's Ed25519 signing can produce a wrong S for large secret scalars
+
+**Description.** pinenacl 0.6.0 accumulates the signature scalar in an `Int32List(64)` (TweetNaCl keeps it as `i64`). In `_modL`, `16 * x[i] * L[k]` can exceed 2^31 before it is stored, so it wraps and the carry is taken from the wrapped value. Measured (2026-12-16): with the largest clamped scalar about 0.04% of signatures are wrong; for keys derived from a seed (how `SigningKey(seed: …)` and this library make them) none in 10,000,000 sampled, largest stored value 2^30.83. A wrong signature fails verification (pinenacl and `verifyEd25519Strict`) — the effect is a signature that does not verify, not a forgery. Whether a wrong S reveals anything about the scalar has not been assessed.
+
+**Fix.** A fork of pinenacl with the fix (computed in a local integer, exact floor division so it also holds under dart2js; correct signatures byte-identical): https://github.com/kennss/pinenacl-dart, tag `v0.6.0+calidalab.1`, commit `46eddc5916a4aa248f19276188503ea4228e593c`. Upstream has had no commits since 2024-08. pub.dev packages cannot depend on git, so this package still requires `pinenacl ^0.6.0`; an application can take the fix with:
+
+```yaml
+dependency_overrides:
+  pinenacl:
+    git:
+      url: https://github.com/kennss/pinenacl-dart.git
+      ref: 46eddc5916a4aa248f19276188503ea4228e593c
+```
+
+The R-3 native backend removes the dependency on this code path.
+
 ### A-2 — `SignalProtocolService` imports `dart:io`; Flutter Web builds fail
 
 **Description.** `saveSessionStore` / `loadSessionStore` use `dart:io`'s `File`. On Dart-to-JS compilation (Flutter Web), this fails.
@@ -258,7 +274,7 @@ try {
 
 | Library | Algorithms | Notes |
 |---------|-----------|-------|
-| `pinenacl ^0.6.0` | X25519, Ed25519, XSalsa20-Poly1305 | Pure Dart port of TweetNaCl. |
+| `pinenacl ^0.6.0` | X25519, Ed25519, XSalsa20-Poly1305 | Pure Dart port of TweetNaCl. Ed25519 signing has a known overflow for large scalars (R-9) — fixed in the fork named there. |
 | `crypto ^3.0.7` | SHA-256, HMAC-SHA256 | dart-lang team (since 0.6.0; HKDF is built over it here). Brings `typed_data`. |
 
 ---

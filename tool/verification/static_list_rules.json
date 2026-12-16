@@ -1,0 +1,568 @@
+{
+  "about": "Hand-written classification of the pinenacl static list (verification design §3.2-3.5). First matching rule wins; fields: file, fn, cat, context, code (regex on the trimmed line) select; operand, max, verdict, why classify.",
+  "entryPoints": {
+    "secret": [
+      "crypto_scalarmult",
+      "crypto_scalarmult_base",
+      "crypto_sign",
+      "crypto_sign_keypair",
+      "crypto_secretbox",
+      "crypto_secretbox_open",
+      "crypto_box",
+      "crypto_box_open",
+      "crypto_box_beforenm",
+      "crypto_box_afternm",
+      "crypto_box_open_afternm",
+      "crypto_box_keypair",
+      "crypto_stream",
+      "crypto_stream_xor",
+      "crypto_stream_salsa20",
+      "crypto_stream_salsa20_xor",
+      "crypto_onetimeauth",
+      "crypto_onetimeauth_verify",
+      "crypto_hash",
+      "crypto_core_salsa20",
+      "crypto_core_hsalsa20",
+      "crypto_auth_hmacsha512",
+      "crypto_auth_hmacsha256",
+      "crypto_sign_ed25519_sk_to_x25519_sk",
+      "crypto_scalar_base",
+      "randombytes"
+    ],
+    "public": [
+      "crypto_sign_open",
+      "crypto_sign_ed25519_pk_to_x25519_pk",
+      "crypto_point_add",
+      "crypto_verify_16",
+      "crypto_verify_32",
+      "crypto_verify_64"
+    ]
+  },
+  "rules": [
+    {
+      "id": "verify64-half",
+      "fn": "_crypto_verify_64",
+      "cat": "compare",
+      "operand": "public",
+      "verdict": "problem",
+      "why": "crypto_verify_64 compares only the first 32 of its 64 bytes (_vn(..., 32)). Neither dart-signal-protocol nor the app calls it; pinenacl itself does not either."
+    },
+    {
+      "id": "vn",
+      "fn": "_vn",
+      "cat": [
+        "shift",
+        "compare"
+      ],
+      "operand": "secret",
+      "verdict": "safe",
+      "why": "Constant-time compare: ORs the XOR of all n bytes, then (1 & ((d - 1) >> 8)) - 1 with d in [0, 255]; the arithmetic shift of -1 gives the same result as TweetNaCl's unsigned shift. No early exit."
+    },
+    {
+      "id": "vn-length",
+      "fn": "_vn",
+      "cat": "branch",
+      "operand": "fixed",
+      "verdict": "excluded",
+      "why": "n is a constant at every call site (16 or 32)."
+    },
+    {
+      "id": "verify-call",
+      "fn": [
+        "_crypto_verify_16",
+        "_crypto_verify_32",
+        "_crypto_onetimeauth_verify"
+      ],
+      "cat": "compare",
+      "operand": "secret",
+      "verdict": "safe",
+      "why": "Tag / encoding compare through _vn (16 or 32 bytes, constant time).",
+      "context": "secret"
+    },
+    {
+      "id": "salsa-list",
+      "fn": [
+        "_core_salsa20",
+        "_core_hsalsa20"
+      ],
+      "cat": "list",
+      "operand": "secret",
+      "verdict": "check",
+      "why": "Int32List.fromList([j0, ..., j15]) first builds a growable List<int> of the 32-bit key / nonce / constant words. On compressed-pointer arm64 builds (Flutter) a Smi holds 31 bits, so words >= 2^30 are boxed and the number of allocations depends on key bits 30-31. Step 2: does AOT keep the literal and box?"
+    },
+    {
+      "id": "salsa-shift",
+      "fn": [
+        "_core_salsa20",
+        "_core_hsalsa20"
+      ],
+      "cat": "shift",
+      "operand": "secret",
+      "verdict": "safe",
+      "why": "Constant shift amounts only: little-endian word loads (bytes << 8/16/24, < 2^32), rotations (u << k | _shr32(u, 32 - k)) and byte extraction (x >> 8k)."
+    },
+    {
+      "id": "salsa-store",
+      "fn": [
+        "_core_salsa20",
+        "_core_hsalsa20"
+      ],
+      "cat": "store",
+      "operand": "secret",
+      "max": "wraps mod 2^32 by design (Int32List words); output bytes keep their low 8 bits",
+      "verdict": "safe",
+      "why": "Salsa20 is defined on 32-bit words: the Int32List store is the mod-2^32 reduction of the add and rotate. Checked by 258 XSalsa20-Poly1305 vectors (2 NaCl C + 256 Go) and pinenacl's own vectors."
+    },
+    {
+      "id": "stream-store",
+      "fn": [
+        "crypto_stream_salsa20_xor",
+        "crypto_stream_salsa20",
+        "crypto_stream",
+        "crypto_stream_xor"
+      ],
+      "cat": "store",
+      "operand": "secret",
+      "max": "bytes (<= 0xff)",
+      "verdict": "safe",
+      "why": "Copies of the nonce / counter bytes and keystream XOR into Uint8List."
+    },
+    {
+      "id": "stream-counter",
+      "fn": "crypto_stream_salsa20_xor",
+      "cat": "shift",
+      "operand": "public",
+      "verdict": "excluded",
+      "why": "Block counter (ic >>= 8), a function of the position only."
+    },
+    {
+      "id": "stream-length",
+      "fn": [
+        "crypto_stream_salsa20_xor",
+        "crypto_stream_salsa20"
+      ],
+      "cat": "branch",
+      "operand": "public",
+      "verdict": "excluded",
+      "why": "Loops and branches on the remaining length b."
+    },
+    {
+      "id": "secretbox-length",
+      "fn": [
+        "crypto_secretbox",
+        "crypto_secretbox_open"
+      ],
+      "cat": "branch",
+      "code": "\\bd < 32",
+      "operand": "public",
+      "verdict": "excluded",
+      "why": "Length check."
+    },
+    {
+      "id": "secretbox-reject",
+      "fn": "crypto_secretbox_open",
+      "cat": [
+        "branch",
+        "compare"
+      ],
+      "code": "_crypto_onetimeauth_verify",
+      "operand": "public",
+      "verdict": "safe",
+      "why": "Branches on the outcome of the constant-time tag check (Poly1305 -> _crypto_verify_16 -> _vn); the outcome (accept / reject) is public. SecretBox.decrypt adds no other comparison."
+    },
+    {
+      "id": "car-div",
+      "fn": "_car25519",
+      "cat": "div",
+      "operand": "secret",
+      "verdict": "check",
+      "why": "~/ 0x10000 on a secret limb (TweetNaCl-js: Math.floor, C: >> 16). Value: the carry chain keeps the field element exact for any rounding; ~/ only moves the remainder into (-2^16, 2^16), which the later carries and _pack25519 absorb (RFC 7748 1M iterations, 100k sign round trips). Timing: whether arm64 AOT emits shifts or SDIV for a constant power-of-two divisor is step 2 (§3.1)."
+    },
+    {
+      "id": "car-store",
+      "fn": "_car25519",
+      "cat": "store",
+      "operand": "secret",
+      "max": "|o[i]| < 2^16; o[0] + 38(c - 1) with |c| <= 2^15",
+      "verdict": "safe",
+      "why": "Carried limbs."
+    },
+    {
+      "id": "mul-div",
+      "fn": "_M_off",
+      "cat": "div",
+      "operand": "secret",
+      "verdict": "check",
+      "why": "Same as car-div: 32 carries (two passes) of ~/ 0x10000 on secret 64-bit accumulators."
+    },
+    {
+      "id": "mul-store",
+      "fn": "_M_off",
+      "cat": "store",
+      "operand": "secret",
+      "max": "|t_i| < 2^16, t0 < 2^16 + 38 after the second carry pass",
+      "verdict": "safe",
+      "why": "Products accumulate in 64-bit locals t0..t30 (<= 586 * B^2 = 2^45.2 for inputs |limb| <= B = 2^18; dart2js doubles hold 2^53); only the carried limbs are stored."
+    },
+    {
+      "id": "add-sub-store",
+      "fn": [
+        "_A_off",
+        "_Z_off"
+      ],
+      "cat": "store",
+      "operand": "secret",
+      "max": "< 2^18.2",
+      "verdict": "safe",
+      "why": "Inputs are carried limbs (< 2^16 + 38) or at most two _A/_Z deep (point addition: _A(d, d, d) then _Z(f, d, c))."
+    },
+    {
+      "id": "sel-store",
+      "fn": "_sel25519_off",
+      "cat": "store",
+      "operand": "secret",
+      "max": "int32 (XOR of int32 values)",
+      "verdict": "safe",
+      "why": "Masked swap, mask c = ~(b - 1) from a 0/1 bit: no branch, no index on the bit."
+    },
+    {
+      "id": "copy-store",
+      "fn": [
+        "_set25519",
+        "_inv25519",
+        "_reduce"
+      ],
+      "cat": "store",
+      "operand": "secret",
+      "max": "same as the source limb / byte",
+      "verdict": "safe",
+      "why": "Element copies and zeroing."
+    },
+    {
+      "id": "inv-exponent",
+      "fn": [
+        "_inv25519",
+        "_pow2523"
+      ],
+      "cat": [
+        "branch",
+        "compare"
+      ],
+      "operand": "fixed",
+      "verdict": "excluded",
+      "why": "a is the loop counter: the exponent p - 2 (or (p - 5) / 8) is a constant, the square-and-multiply pattern is fixed."
+    },
+    {
+      "id": "pack",
+      "fn": "_pack25519",
+      "cat": [
+        "store",
+        "shift"
+      ],
+      "operand": "secret",
+      "max": "m in [-2^17, 2^16]; t[i] in [0, 2^16) after three carries",
+      "verdict": "safe",
+      "why": "Borrow bit (m >> 16) & 1 is bit 16 of the two's complement, as with TweetNaCl's arithmetic shift; final select by _sel25519_off (no branch); t[i] >> 8 <= 0xff."
+    },
+    {
+      "id": "unpack",
+      "fn": "_unpack25519",
+      "cat": [
+        "store",
+        "shift"
+      ],
+      "operand": "public",
+      "max": "<= 0xffff",
+      "verdict": "excluded",
+      "why": "Decodes a public value (the peer's u-coordinate in X25519, a public key or R in verification)."
+    },
+    {
+      "id": "scalarmult-clamp",
+      "fn": "crypto_scalarmult",
+      "cat": "store",
+      "code": "^z\\[",
+      "operand": "secret",
+      "max": "Int8List: bytes 128..255 wrap to negative",
+      "verdict": "safe",
+      "why": "z is Int8List (TweetNaCl: u8); only bits 0..7 are read later ((z >> k) & 1 with k <= 7), which the wrap keeps. Clamping (z[31] = (n[31] & 127) | 64; z[0] &= 248) is done here, whatever the caller did. RFC 7748 1 / 1,000 / 1,000,000 iterations."
+    },
+    {
+      "id": "scalarmult-state",
+      "fn": "crypto_scalarmult",
+      "cat": "store",
+      "operand": "secret",
+      "max": "limbs <= 0xffff or constants",
+      "verdict": "safe",
+      "why": "Ladder initialisation and output copies."
+    },
+    {
+      "id": "scalarmult-bit",
+      "fn": "crypto_scalarmult",
+      "cat": "shift",
+      "operand": "secret",
+      "verdict": "safe",
+      "why": "Scalar bit (z[i >> 3] >> (i & 7)) & 1: i is the fixed loop counter, the bit feeds _sel25519 (no branch, no index)."
+    },
+    {
+      "id": "sha512",
+      "fn": [
+        "_ts64",
+        "_initAdd64",
+        "_updateAdd64",
+        "_finalizeAdd64",
+        "crypto_hashblocks_hl",
+        "_shr32",
+        "_crypto_hash_off"
+      ],
+      "cat": [
+        "store",
+        "shift"
+      ],
+      "code": "^(?!i = \\(j << 3\\))(?!_ts64\\(x, n)",
+      "operand": "secret",
+      "max": "16-bit partial sums (< 2^20); word stores wrap mod 2^32 by design",
+      "verdict": "safe",
+      "why": "64-bit words emulated as hi / lo 32-bit halves; constant shift amounts. FIPS 180 examples plus package:crypto on lengths 0..300 and block edges (936 differential cases)."
+    },
+    {
+      "id": "sha512-position",
+      "fn": [
+        "crypto_hashblocks_hl",
+        "_crypto_hash_off"
+      ],
+      "cat": [
+        "branch",
+        "shift",
+        "div",
+        "store"
+      ],
+      "operand": "public",
+      "verdict": "excluded",
+      "why": "Message position and length (n, b, iteration, j < 16): public even when the content is secret."
+    },
+    {
+      "id": "pack-sign",
+      "fn": "_pack",
+      "cat": [
+        "store",
+        "shift"
+      ],
+      "operand": "secret",
+      "max": "byte",
+      "verdict": "safe",
+      "why": "Sign bit into byte 31."
+    },
+    {
+      "id": "scalarbase-bit",
+      "fn": "_scalarmult",
+      "cat": "shift",
+      "operand": "secret",
+      "verdict": "safe",
+      "why": "Scalar bit with the fixed loop counter as shift and index; feeds _cswap (no branch)."
+    },
+    {
+      "id": "sign-bytes",
+      "fn": [
+        "crypto_sign_keypair",
+        "crypto_sign",
+        "crypto_sign_ed25519_sk_to_x25519_sk"
+      ],
+      "cat": "store",
+      "code": "^(?!x\\[i \\+ j\\])",
+      "operand": "secret",
+      "max": "bytes",
+      "verdict": "safe",
+      "why": "Seed / hash / key copies and clamping into Uint8List."
+    },
+    {
+      "id": "sign-accumulate",
+      "fn": "crypto_sign",
+      "cat": "store",
+      "code": "^x\\[i \\+ j\\]",
+      "operand": "secret",
+      "max": "<= 32 * 255 * 255 < 2^21",
+      "verdict": "safe",
+      "why": "h * d product sums (h reduced mod L, d the clamped scalar, both bytes) into Int32List(64)."
+    },
+    {
+      "id": "sign-mode",
+      "fn": "crypto_sign",
+      "cat": "branch",
+      "operand": "public",
+      "verdict": "excluded",
+      "why": "extended / pk_offset is the API mode; n is the message length."
+    },
+    {
+      "id": "modl-H1",
+      "fn": "_modL",
+      "cat": [
+        "store",
+        "shift"
+      ],
+      "code": "x\\[j\\] \\+= carry - 16 \\* x\\[i\\]|carry = \\(x\\[j\\] \\+ 128\\) >> 8|x\\[j\\] -= carry << 8",
+      "operand": "secret",
+      "max": "16 * x[i] * 0xf9 reaches 2^31.17 (rows 51-52)",
+      "verdict": "problem",
+      "why": "H-1: the row value is stored into Int32List first (wraps past 2^31) and the carry is read back from the wrapped value, so S is wrong for large scalars (0.042% at the maximum clamped scalar). Fixed in kennss/pinenacl-dart 0.6.0+calidalab.1."
+    },
+    {
+      "id": "modl-fixed-row",
+      "fn": "_modL",
+      "cat": "div",
+      "code": "_modLCarryBias",
+      "operand": "secret",
+      "max": "",
+      "verdict": "check",
+      "why": "The fork's fix computes the row value v in a local int and the carry as floor((v + 128) / 256) with an exact positive bias, so the value is right on the VM and on the web (1M model inputs, 20/20 repro, RFC 8032, dart2js). Timing: ~/ 256 on a secret value — step 2 checks that arm64 AOT emits a shift, not SDIV."
+    },
+    {
+      "id": "modl-fixed-store",
+      "fn": "_modL",
+      "cat": "store",
+      "code": "x\\[j\\] = v - carry \\* 256",
+      "operand": "secret",
+      "max": "[-128, 127]; local v <= 2^31.17 (64-bit int)",
+      "verdict": "safe",
+      "why": "The fork's fix: only the remainder v - 256 * carry is stored."
+    },
+    {
+      "id": "modl-store",
+      "fn": "_modL",
+      "cat": [
+        "store",
+        "shift"
+      ],
+      "operand": "secret",
+      "max": "x[j] += carry: < 2^24 (row sum < 2^21 + carry < 2^23.2), observed 1,467,792; final loops: bytes",
+      "verdict": "safe",
+      "why": "TweetNaCl's remaining steps on bounded values; signed >> equals C's arithmetic shift."
+    },
+    {
+      "id": "modl-rows",
+      "fn": "_modL",
+      "cat": "branch",
+      "operand": "fixed",
+      "verdict": "excluded",
+      "why": "Row bounds j = i - 32 .. i - 12 from the fixed counter i."
+    },
+    {
+      "id": "random",
+      "fn": "_randombytes_array",
+      "cat": [
+        "store",
+        "shift",
+        "div",
+        "branch",
+        "compare"
+      ],
+      "operand": "secret",
+      "max": "bytes",
+      "verdict": "safe",
+      "why": "Bytes of Random.secure().nextInt(2^32); i % 4 and iter == 0 depend on the index only."
+    },
+    {
+      "id": "poly-key",
+      "fn": "Poly1305",
+      "cat": [
+        "store",
+        "shift"
+      ],
+      "operand": "secret",
+      "max": "13-bit limbs (masked), pad 16-bit words",
+      "verdict": "safe",
+      "why": "Key load and clamping of r with constant shifts and masks."
+    },
+    {
+      "id": "poly-length",
+      "fn": [
+        "_blocks",
+        "finish",
+        "update"
+      ],
+      "cat": [
+        "branch",
+        "compare",
+        "div"
+      ],
+      "operand": "public",
+      "verdict": "excluded",
+      "why": "_fin, _leftover, bytes and want follow the message length."
+    },
+    {
+      "id": "poly-hibit",
+      "fn": "_blocks",
+      "cat": "shift",
+      "code": "hibit",
+      "operand": "public",
+      "verdict": "excluded",
+      "why": "Final-block flag."
+    },
+    {
+      "id": "poly-blocks",
+      "fn": "_blocks",
+      "cat": [
+        "store",
+        "shift"
+      ],
+      "operand": "secret",
+      "max": "h limbs < 2^13 + carry",
+      "verdict": "safe",
+      "why": "H-2: products d0..d9 accumulate in 64-bit locals and are carried before the store."
+    },
+    {
+      "id": "poly-finish",
+      "fn": "finish",
+      "cat": [
+        "store",
+        "shift"
+      ],
+      "code": "^_buffer",
+      "operand": "public",
+      "verdict": "excluded",
+      "why": "Padding of the last partial block."
+    },
+    {
+      "id": "poly-finish-math",
+      "fn": "finish",
+      "cat": [
+        "store",
+        "shift"
+      ],
+      "operand": "secret",
+      "max": "limbs < 2^13 (+ carry); 16-bit output words",
+      "verdict": "safe",
+      "why": "H-2: the subtraction of 2^130 - 5 is selected by mask, not by a branch; g[9] after -(1 << 13) and the 0xffff-reduced mask give the same result in Int32List (results doc, H-2)."
+    },
+    {
+      "id": "poly-update",
+      "fn": "update",
+      "cat": "store",
+      "operand": "public",
+      "verdict": "excluded",
+      "why": "Buffers message bytes (public: the ciphertext)."
+    },
+    {
+      "id": "poly-fields",
+      "fn": "(field)",
+      "cat": "field",
+      "code": "_leftover|_fin",
+      "operand": "public",
+      "verdict": "excluded",
+      "why": "Length state."
+    },
+    {
+      "id": "unused-hmac",
+      "fn": [
+        "_crypto_auth",
+        "_xor",
+        "_crypto_hash_sha256",
+        "_rotr32",
+        "crypto_auth_hmacsha256",
+        "crypto_auth_hmacsha512"
+      ],
+      "operand": "secret",
+      "verdict": "out-of-scope",
+      "why": "pinenacl's HMAC / SHA-256: not called (dart-signal-protocol and the app use package:crypto)."
+    }
+  ]
+}
