@@ -484,7 +484,7 @@ This library has **two** runtime dependencies, both Pure Dart:
 ```yaml
 dependencies:
   crypto: ^3.0.7     # dart-lang team: SHA-256, HMAC-SHA256 (HKDF is built over it here)
-  pinenacl: ^0.6.0   # TweetNaCl Pure Dart port (Curve25519, Ed25519, XSalsa20-Poly1305)
+  pinenacl: ^0.7.0   # TweetNaCl Pure Dart port (Curve25519, Ed25519, XSalsa20-Poly1305)
 ```
 
 `pinenacl` is a Pure Dart port of the well-vetted TweetNaCl library; `crypto` is maintained by the Dart team (it brings `typed_data`). No native binaries are linked, no Platform Channels are used. Dart SDK 3.4 or later.

@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- **pinenacl `^0.7.0`.** Upstream released the fixes of R-9 (Ed25519 signing
+  gave a wrong S for large secret scalars; `crypto_verify_64` compared 32 of
+  64 bytes) and R-10 (field-arithmetic carries and the Salsa20 state not
+  constant-time under Flutter's arm64 AOT) as pinenacl 0.7.0 (PRs #25 and #26,
+  2026-12-19), code identical to the fork tag `v0.6.0+calidalab.2`. The
+  `dependency_overrides` on the fork is no longer needed; on 0.6.0 of this
+  package, override `pinenacl: 0.7.0` (SECURITY.md R-9).
+
 ## [0.6.0] - 2026-12-10
 
 Fourth backport from the reference SnowChat deployment: what the app's copy of
