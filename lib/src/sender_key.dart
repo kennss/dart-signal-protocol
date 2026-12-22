@@ -10,7 +10,8 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-03-30
-/// @lastUpdated 2026-11-23 (wire format v4 only — the v3 / v1 formats, rotation versions, the
+/// @lastUpdated 2026-12-22 (0.7.0: SenderKeyFailure.evicted; a replaced own chain loses its signing seed; a new group
+///              id must not contain ':'). Earlier 2026-11-23 (wire format v4 only — the v3 / v1 formats, rotation versions, the
 ///              origin-SKDM cache, needsResave and the legacy record formats are gone; the SKDM is
 ///              a fixed 72-byte body whose group and sender come from the caller's authenticated
 ///              context; strict Ed25519; English-only comments). Earlier 2026-04-20 (backport:
@@ -50,7 +51,8 @@ import 'hkdf.dart' show hmacSha256;
 
 /// Maximum number of forward-ratchet steps allowed when decrypting
 /// out-of-order messages (prevents DoS via huge iteration gaps).
-/// Signal uses 25,000 to support large groups with out-of-order delivery.
+/// Of the messages skipped on the way, the latest [maxCachedMessageKeys] can
+/// still be read when they come.
 const int maxForwardRatchetSteps = 25000;
 
 /// Maximum number of chains (SenderKeyState) kept per sender: a new own chain
@@ -124,9 +126,14 @@ enum SenderKeyFailure {
   /// receiver throw away a good key.
   signature,
 
-  /// The chain has moved past this message and its key is no longer cached
-  /// (or the message was already read: a key reads one message).
+  /// The chain has moved past this message and its key is not here: read
+  /// before (a copy — a key reads one message), or sent before the position
+  /// this receiver was given.
   expired,
+
+  /// Signed by the sender and never read, but its key was dropped
+  /// ([maxCachedMessageKeys]): the message is lost.
+  evicted,
 
   /// The message is more than [maxForwardRatchetSteps] ahead of the chain.
   tooFarAhead,
@@ -171,13 +178,29 @@ class SenderKeyState {
   /// Ed25519 signing public key (used to authenticate sender).
   Uint8List signingKeyPublic;
 
-  /// Ed25519 signing private key seed (only present for our own sender key).
+  /// Ed25519 signing private key seed (only present for our own sender key,
+  /// and only while its chain is the current one).
   Uint8List? signingKeyPrivate;
 
   /// Out-of-order message key cache: iteration → derived message key.
   /// When receiving a message with a future iteration, intermediate keys
   /// are cached here for later out-of-order messages.
   final Map<int, Uint8List> cachedMessageKeys;
+
+  /// The iterations whose cached keys were dropped by [maxCachedMessageKeys],
+  /// as closed ranges [first, last], oldest first, at most
+  /// [maxEvictedRanges]. Such a message is not a copy: it was never read.
+  final List<(int, int)> evicted;
+  static const int maxEvictedRanges = 200;
+
+  void _markEvicted(int iteration) {
+    if (evicted.isNotEmpty && evicted.last.$2 + 1 == iteration) {
+      evicted.last = (evicted.last.$1, iteration);
+      return;
+    }
+    evicted.add((iteration, iteration));
+    if (evicted.length > maxEvictedRanges) evicted.removeAt(0);
+  }
 
   SenderKeyState({
     required this.chainId,
@@ -186,7 +209,9 @@ class SenderKeyState {
     required this.signingKeyPublic,
     this.signingKeyPrivate,
     Map<int, Uint8List>? cachedMessageKeys,
-  }) : cachedMessageKeys = cachedMessageKeys ?? {};
+    List<(int, int)>? evicted,
+  })  : cachedMessageKeys = cachedMessageKeys ?? {},
+        evicted = evicted ?? [];
 
   /// Derive the current message key from the chain key.
   /// messageKey = HMAC-SHA256(chainKey, 0x01)
@@ -214,6 +239,11 @@ class SenderKeyState {
         (k, v) => MapEntry(k.toString(), _bytesToHex(v)),
       );
     }
+    if (evicted.isNotEmpty) {
+      json['evicted'] = [
+        for (final (first, last) in evicted) [first, last]
+      ];
+    }
     return json;
   }
 
@@ -235,6 +265,10 @@ class SenderKeyState {
           ? _hexToBytes(json['signingKeyPrivate'] as String)
           : null,
       cachedMessageKeys: cached,
+      evicted: [
+        for (final r in json['evicted'] as List? ?? const [])
+          ((r as List)[0] as int, r[1] as int),
+      ],
     );
   }
 }
@@ -249,11 +283,23 @@ class SenderKeyState {
 class SenderKeyRecord {
   final List<SenderKeyState> states;
 
-  SenderKeyRecord({required this.states});
+  SenderKeyRecord({required this.states}) {
+    _dropReplacedSeeds();
+  }
+
+  /// Only the current own chain signs. A seed kept with a replaced chain
+  /// would let whoever gets at it sign on that chain — also those that
+  /// versions up to 0.6.0 stored.
+  void _dropReplacedSeeds() {
+    for (final s in states.skip(1)) {
+      s.signingKeyPrivate = null;
+    }
+  }
 
   /// Add a new state (newest first). Evicts oldest if over limit.
   void addState(SenderKeyState state) {
     states.insert(0, state);
+    _dropReplacedSeeds();
     while (states.length > maxSenderKeyStates) {
       states.removeLast();
     }
@@ -384,17 +430,29 @@ class SenderKeyManager {
   SenderKeyManager({Map<String, SenderKeyRecord>? senderKeys})
       : _senderKeys = senderKeys ?? {};
 
+  /// Whether [groupId] can be told from the sender in a record key. A ':' in
+  /// it cannot — ("a", "b:c") and ("a:b", "c") are one record — so a new group
+  /// may not have one. Records of such a group that are here already work on.
+  bool _canName(String groupId) =>
+      !groupId.contains(':') ||
+      _senderKeys.keys.any((k) => k.startsWith('$groupId:'));
+
   /// Create our own sender key for a group: a new chain, at position 0.
   /// Earlier own chains stay (up to [maxSenderKeyStates]). Call it again
   /// (and distribute the result) whenever a member leaves, so the departed
   /// member cannot read later messages.
+  ///
+  /// Throws [ArgumentError] for an empty [myId] and for a new [groupId] that
+  /// contains ':'.
   SenderKeyDistributionMessage createSenderKey(
     String groupId,
     String myId,
   ) {
     if (myId.isEmpty) {
-      throw ArgumentError(
-          'createSenderKey: myId must not be empty (group $groupId)');
+      throw ArgumentError('createSenderKey: myId must not be empty');
+    }
+    if (!_canName(groupId)) {
+      throw ArgumentError('createSenderKey: a group id must not contain ":"');
     }
     final chainKey = _randomBytes(32);
     final signingKey = ed.SigningKey.generate();
@@ -432,11 +490,12 @@ class SenderKeyManager {
   /// it either (a second copy would start with an empty key cache and be
   /// found first). Returns true when the key is held afterwards (installed
   /// now, or already there), false when the message was refused: an empty
-  /// sender, a field out of range, or a signing key that is not a strict
+  /// sender, a new group id with ':' in it, a field out of range, or a
+  /// signing key that is not a strict
   /// Ed25519 key (such a key can never verify a message; installed, it
   /// would only sit in front of a good one).
   bool processSenderKey(SenderKeyDistributionMessage message) {
-    if (message.senderId.isEmpty) return false;
+    if (message.senderId.isEmpty || !_canName(message.groupId)) return false;
     if (message.chainKey.length != 32 ||
         message.signingKey.length != 32 ||
         message.iteration < 0 ||
@@ -585,6 +644,12 @@ class SenderKeyManager {
     // Out-of-order (past) message.
     if (messageIteration < state.iteration) {
       final cachedKey = state.cachedMessageKeys[messageIteration];
+      if (cachedKey == null &&
+          state.evicted.any(
+              (r) => r.$1 <= messageIteration && messageIteration <= r.$2)) {
+        throw const SenderKeyException(
+            SenderKeyFailure.evicted, 'The key of this message was dropped.');
+      }
       if (cachedKey == null) {
         throw SenderKeyException(
           SenderKeyFailure.expired,
@@ -622,7 +687,9 @@ class SenderKeyManager {
     // bounds memory.
     state.cachedMessageKeys.addAll(skipped);
     while (state.cachedMessageKeys.length > maxCachedMessageKeys) {
-      state.cachedMessageKeys.remove(state.cachedMessageKeys.keys.first);
+      final oldest = state.cachedMessageKeys.keys.first;
+      state.cachedMessageKeys.remove(oldest);
+      state._markEvicted(oldest);
     }
 
     // Advance chain past this message.
@@ -643,7 +710,9 @@ class SenderKeyManager {
     _senderKeys.remove('$groupId:$senderId');
   }
 
-  /// Drop every key of [groupId] (ours and the members').
+  /// Drop every key of [groupId] (ours and the members'). Of groups stored by
+  /// versions up to 0.6.0 whose id has a ':', those that start with
+  /// "[groupId]:" go too.
   void removeGroup(String groupId) {
     final prefix = '$groupId:';
     _senderKeys.removeWhere((k, _) => k.startsWith(prefix));

@@ -18,7 +18,7 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-11-10
-/// @lastUpdated 2026-12-10 (0.6.0: no directory lookup on the receive path — a binding-less prekey message is
+/// @lastUpdated 2026-12-22 (0.7.0: a raw wire map in the bundle is BAD_PREKEY_BUNDLE). Earlier 2026-12-10 (0.6.0: no directory lookup on the receive path — a binding-less prekey message is
 ///              refused at once, before any prekey is used; the directory-fallback, server-bound-IK and transient
 ///              lookup cases are gone with the lookup). Earlier 2026-12-09 (decryptMessage takes certifiedIdentityKey — null here: these flows model a
 ///              transport that authenticates no identity key). Earlier 2026-11-23 (backport SnowChat 3df0cc5 / 0aa549b: bindings always mandatory —
@@ -157,14 +157,15 @@ void main() {
       );
     });
 
-    test('raw wire map instead of a parsed IdentityBinding -> ArgumentError',
+    test('raw wire map instead of a parsed IdentityBinding -> refused',
         () async {
       final b = bob.bundle()
         ..['identityBinding'] = bob.bindingFor(epoch: 1).toWireJson();
       await expectLater(
         alice.signal.createSession(
             recipientId: bob.peerId, deviceId: _devB, preKeyBundle: b),
-        throwsArgumentError,
+        throwsA(isA<SignalProtocolException>()
+            .having((e) => e.code, 'code', badPreKeyBundleCode)),
       );
     });
 

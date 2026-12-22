@@ -12,7 +12,7 @@ welcome.
 3. Create a feature branch: `git checkout -b feature/my-improvement`
 4. Make your changes.
 5. Run `dart analyze` to check for issues.
-6. Run `dart test` (once tests are added).
+6. Run `dart test`.
 7. Commit with a clear message (see [Commit messages](#commit-messages)).
 8. Push to your fork and open a Pull Request.
 
@@ -32,8 +32,8 @@ needed. Some particularly valuable contributions:
   duplicate, refused). The two cannot read each other's messages: the
   AEAD, the KDF labels and the encoding differ. libsignal is AGPL-3.0,
   so such a harness lives in its own repository, not here.
-- **Unit tests** — coverage is currently very low. Tests for X25519,
-  HKDF, X3DH, Double Ratchet, Sender Key would all be welcome.
+- **Tests** — what is there is listed in `test/README.md`; a case that is
+  missing there is welcome.
 - **Side-channel analysis** — identify any timing-sensitive operations
   that could leak key material under VM/JIT execution.
 
@@ -47,10 +47,8 @@ needed. Some particularly valuable contributions:
 
 ### Low priority (but welcome)
 
-- **Sealed Sender** implementation.
 - **PNI (Phone Number Identity)** implementation.
-- **Storage layer reference implementations** (e.g., in-memory store
-  for tests).
+- **A `SignalStateStore` over a common database**, as a package of its own.
 
 ## What we will not accept
 

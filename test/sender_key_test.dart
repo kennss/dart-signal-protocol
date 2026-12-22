@@ -13,7 +13,7 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-04-10
-/// @lastUpdated 2026-11-23 (rewritten for wire format v4: the v3 / v1 formats, rotation versions,
+/// @lastUpdated 2026-12-22 (keys dropped by the limit, seeds of replaced chains, group ids with ":"). Earlier 2026-11-23 (rewritten for wire format v4: the v3 / v1 formats, rotation versions,
 ///              the origin-SKDM cache and the JSON distribution message are gone)
 ///
 /// @functions
@@ -370,6 +370,79 @@ void main() {
         expect(_failure(() => pair.receiveBound(m[i], bindings[i])),
             SenderKeyFailure.expired);
       }
+    });
+
+    test('a message whose key was dropped is told from a copy, also after a restart', () {
+      final chain = SenderKeyState(
+        chainId: 77,
+        iteration: 0,
+        chainKey: (Uint8List(32)..fillRange(0, 32, 1)),
+        signingKeyPublic: Uint8List.fromList(ed.SigningKey(seed: (Uint8List(32)..fillRange(0, 32, 9))).verifyKey.asTypedList),
+        signingKeyPrivate: (Uint8List(32)..fillRange(0, 32, 9)),
+      );
+      final sender = SenderKeyManager(senderKeys: {'$_group:$_alice': SenderKeyRecord(states: [chain])});
+      Uint8List say(String text) => sender.encryptBoundGroupMessage(_group, _alice, _text(text), binding);
+      final receiver = SenderKeyManager()
+        ..processSenderKey(SenderKeyDistributionMessage(
+          groupId: _group,
+          senderId: _alice,
+          chainId: 77,
+          iteration: 0,
+          chainKey: (Uint8List(32)..fillRange(0, 32, 1)),
+          signingKey: chain.signingKeyPublic,
+        ));
+      final m = [for (var i = 0; i < 12; i++) say('m$i')];
+      while (chain.iteration < maxCachedMessageKeys + 11) {
+        chain.ratchet();
+      }
+      final last = say('last');
+      receiver.decryptBoundGroupMessage(_group, _alice, m[3], binding);
+      // Skips the rest: the keys of m0, m1, m2 and m4 … m10 are dropped.
+      receiver.decryptBoundGroupMessage(_group, _alice, last, binding);
+      final record = SenderKeyRecord.fromJson(
+          jsonDecode(jsonEncode(receiver.toJson()['$_group:$_alice'])) as Map<String, dynamic>);
+      expect(record.current.cachedMessageKeys, hasLength(maxCachedMessageKeys));
+      expect(record.current.evicted, [(0, 2), (4, 10)]);
+      final again = SenderKeyManager(senderKeys: {'$_group:$_alice': record});
+      SenderKeyFailure? why(Uint8List data) =>
+          _failure(() => again.decryptBoundGroupMessage(_group, _alice, data, binding));
+      for (final i in [0, 2, 4, 10]) {
+        expect(why(m[i]), SenderKeyFailure.evicted, reason: 'm$i');
+      }
+      expect(why(m[3]), SenderKeyFailure.expired, reason: 'a copy');
+      expect(why(m[11]), isNull);
+      expect(why(m[11]), SenderKeyFailure.expired);
+      final forged = Uint8List.fromList(m[0])..[m[0].length - 1] ^= 1;
+      expect(why(forged), SenderKeyFailure.signature);
+    });
+
+    test('only the current own chain keeps its signing seed, stored ones of old builds included', () {
+      final keys = SenderKeyManager()
+        ..createSenderKey(_group, _alice)
+        ..createSenderKey(_group, _alice);
+      final json = jsonDecode(jsonEncode(keys.toJson()['$_group:$_alice'])) as Map<String, dynamic>;
+      final states = json['states'] as List;
+      expect([for (final s in states) (s as Map).containsKey('signingKeyPrivate')], [true, false]);
+      (states[1] as Map)['signingKeyPrivate'] = '07' * 32;
+      expect(SenderKeyRecord.fromJson(json).states[1].signingKeyPrivate, isNull);
+      keys.encryptBoundGroupMessage(_group, _alice, _text('still sends'), binding);
+    });
+
+    test('a new group id with ":" is refused, a stored one works on', () {
+      final keys = SenderKeyManager();
+      expect(() => keys.createSenderKey('a:b', _alice), throwsArgumentError);
+      final other = SenderKeyManager().createSenderKey(_group, _bob);
+      SenderKeyDistributionMessage of(String group) => SenderKeyDistributionMessage.deserialize(other.serialize(),
+          groupId: group, senderId: _bob)!;
+      expect(keys.processSenderKey(of('a:b')), isFalse);
+      expect(keys.toJson(), isEmpty);
+      expect(keys.processSenderKey(of('a')), isTrue);
+
+      final stored = SenderKeyManager()..createSenderKey('a', _alice);
+      final old = SenderKeyManager.fromJson({'a:b:$_alice': stored.toJson()['a:$_alice']});
+      expect(old.processSenderKey(of('a:b')), isTrue);
+      old.createSenderKey('a:b', _alice);
+      old.encryptBoundGroupMessage('a:b', _alice, _text('on'), Uint8List(32));
     });
 
     test('a cached key survives a message that does not open with it', () {

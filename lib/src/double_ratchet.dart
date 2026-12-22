@@ -3,8 +3,9 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-03-30
-/// @lastUpdated 2026-12-22 (V-01: toJson() copies skippedKeys — a snapshot taken before a refused message kept following
-///              the session, so the restore brought its changes back). Earlier 2026-12-10 (0.6.0, backport SnowChat 61d016d — Sealed Sender v3 design §7.2, §15.4:
+/// @lastUpdated 2026-12-22 (0.7.0: MessageGapException — a message further ahead than the skipped-key limit says so;
+///              evictedWith(); hex of a stored session is strict; toJson() copies skippedKeys — a snapshot taken before a
+///              refused message kept following the session, so the restore brought its changes back). Earlier 2026-12-10 (0.6.0, backport SnowChat 61d016d — Sealed Sender v3 design §7.2, §15.4:
 ///              DuplicateMessageException — a message of the current chain below its counter, or of one of the last
 ///              5 peer ratchet keys (previousRemoteRatchetKeys, persisted), with no skipped key, is refused before
 ///              any state moves, never a reason to ratchet with an old key; skipped keys pushed out by the 500-key
@@ -24,8 +25,10 @@
 ///  - DoubleRatchetSession.decrypt(): decrypt an EncryptedMessage into plaintext
 ///  - DoubleRatchetSession.toJson(): serialize session state
 ///  - DoubleRatchetSession.fromJson(): deserialize session state (fields added in 0.6.0 default to empty)
+///  - DoubleRatchetSession.evictedWith(): the record of dropped skipped keys, with more of them
 ///  - DuplicateMessageException: a copy of a message this session already opened
-///  - MessageKeyEvictedException: a message whose skipped key was pushed out by the limit (lost)
+///  - MessageGapException: a message further ahead than the skipped-key limit
+///  - MessageKeyEvictedException: a message whose skipped key was dropped (lost)
 ///  - EncryptedMessage.fromJson(): strict parsing of a received message (FormatException on any malformed field)
 library;
 
@@ -167,10 +170,20 @@ class DuplicateMessageException implements Exception {
   String toString() => 'DuplicateMessageException';
 }
 
-/// A message of this session whose skipped message key was pushed out by the
-/// [maxSkippedKeys] limit: it can no longer be opened here. Not a copy — the
-/// message is lost on this device. Thrown before any state moves. Never reset
-/// the session over it.
+/// The message is more than [maxSkippedKeys] messages ahead of the session. Its
+/// header is not authenticated at that point, and a session the message does
+/// not belong to says it too: it means something only when no other session
+/// opens the message. When it is real, this direction of the session is over —
+/// every later message is as far ahead — until a new session is made.
+class MessageGapException extends StateError implements Exception {
+  MessageGapException(int gap)
+      : super('Too many skipped messages ($gap > $maxSkippedKeys)');
+}
+
+/// A message of this session whose skipped message key was dropped, by the
+/// [maxSkippedKeys] limit or (in [SignalProtocolService]) by its age: it can no
+/// longer be opened here. Not a copy — the message is lost on this device.
+/// Thrown before any state moves. Never reset the session over it.
 class MessageKeyEvictedException implements Exception {
   const MessageKeyEvictedException();
 
@@ -197,15 +210,9 @@ class MessageKeyEvictedException implements Exception {
 /// from an attacker-chosen ratchet public key). If the caller does nothing
 /// else, a single forged message can permanently desynchronise the chain.
 ///
-/// The reference SnowChat integration mitigates this **at the service
-/// layer** rather than inside [decrypt] itself: every decrypt attempt is
-/// wrapped in a snapshot/restore helper that serialises the session via
-/// [toJson] before calling [decrypt] and deserialises the snapshot back
-/// on failure. In addition, superseded sessions are archived (kept alive
-/// for a 1-hour TTL) so in-flight messages encrypted under an old ratchet
-/// remain decryptable. See `SignalProtocolService._trialDecrypt` and
-/// `SignalProtocolService._tryDecryptFromArchive` in this package for the
-/// full pattern.
+/// [SignalProtocolService] handles this above this class: every attempt runs
+/// on a copy made with [fromJson], and the copy takes the place of the session
+/// only after the message opened and the new state was stored.
 ///
 /// **If you call [decrypt] directly** (i.e. bypass [SignalProtocolService]),
 /// you MUST implement equivalent snapshot/restore semantics or a single
@@ -262,7 +269,7 @@ class DoubleRatchetSession {
   /// receiving chains, the current one included).
   static const int maxPreviousRemoteRatchetKeys = 5;
 
-  /// Skipped keys pushed out by [maxSkippedKeys], as "first 16 hex characters
+  /// Skipped keys dropped (by [maxSkippedKeys] or by age), as "first 16 hex characters
   /// of the ratchet key:counter", oldest first, at most
   /// [maxEvictedSkippedKeys]. Such a message is not a copy: it is one this
   /// session can no longer open ([MessageKeyEvictedException]).
@@ -274,6 +281,23 @@ class DoubleRatchetSession {
 
   static String _evictedMarker(String ratchetKeyHex, int counter) =>
       '${ratchetKeyHex.substring(0, 16)}:$counter';
+
+  /// The marker of a skipped key by its name in [skippedKeys].
+  static String _markerOf(String skippedKey) {
+    final sep = skippedKey.lastIndexOf(':');
+    return _evictedMarker(
+        skippedKey.substring(0, sep), int.parse(skippedKey.substring(sep + 1)));
+  }
+
+  /// [evicted] with the skipped keys [gone] (their names in [skippedKeys])
+  /// added.
+  static List<String> evictedWith(
+      List<String> evicted, Iterable<String> gone) {
+    final all = [...evicted, for (final key in gone) _markerOf(key)];
+    return all.length > maxEvictedSkippedKeys
+        ? all.sublist(all.length - maxEvictedSkippedKeys)
+        : all;
+  }
 
   bool _wasEvicted(Uint8List ratchetKey, int counter) => evictedSkippedKeys
       .contains(_evictedMarker(_bytesToHex(ratchetKey), counter));
@@ -394,8 +418,8 @@ class DoubleRatchetSession {
   ///
   /// Handles DH ratchet steps and out-of-order messages. Throws
   /// [DuplicateMessageException] for a copy of a message already opened and
-  /// [MessageKeyEvictedException] for one whose skipped key was pushed out —
-  /// both before any state moves.
+  /// [MessageKeyEvictedException] for one whose skipped key was dropped — both
+  /// before any state moves — and [MessageGapException] for one too far ahead.
   Uint8List decrypt(EncryptedMessage message) {
     // Build header bytes for AD verification
     final headerBytes = message.serializeHeader();
@@ -506,10 +530,7 @@ class DoubleRatchetSession {
     if (receivingChainKey == null) return;
 
     if (until - receiveMessageNumber > maxSkippedKeys) {
-      throw StateError(
-        'Too many skipped messages '
-        '(${until - receiveMessageNumber} > $maxSkippedKeys)',
-      );
+      throw MessageGapException(until - receiveMessageNumber);
     }
 
     while (receiveMessageNumber < until) {
@@ -528,9 +549,7 @@ class DoubleRatchetSession {
         // it: its message is then lost, not a copy.
         final gone = skippedKeys.keys.first;
         skippedKeys.remove(gone);
-        final sep = gone.lastIndexOf(':');
-        evictedSkippedKeys.add(_evictedMarker(
-            gone.substring(0, sep), int.parse(gone.substring(sep + 1))));
+        evictedSkippedKeys.add(_markerOf(gone));
         if (evictedSkippedKeys.length > maxEvictedSkippedKeys) {
           evictedSkippedKeys.removeAt(0);
         }
@@ -768,7 +787,11 @@ String _bytesToHex(Uint8List bytes) {
   return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
 }
 
+/// Strict hex, else [FormatException].
 Uint8List _hexToBytes(String hex) {
+  if (hex.length.isOdd || !_hexPattern.hasMatch(hex)) {
+    throw const FormatException('not an even-length hex string');
+  }
   final bytes = Uint8List(hex.length ~/ 2);
   for (var i = 0; i < bytes.length; i++) {
     bytes[i] = int.parse(hex.substring(i * 2, i * 2 + 2), radix: 16);

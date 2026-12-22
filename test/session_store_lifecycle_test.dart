@@ -5,12 +5,13 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-12-09
-/// @lastUpdated 2026-12-09
+/// @lastUpdated 2026-12-22 (0.7.0: preKeysAnswered(), loadSessionStore() says what it did, time is TrustedTime).
+///              Earlier 2026-12-09
 ///
 /// @functions
-///  - _service(): a SignalProtocolService with an identity and a movable clock
+///  - _service(): a SignalProtocolService without a state store
 ///  - loadSessionStore: plaintext file refused, no key refused, wrong key refused, right key loads
-///  - markSignedPreKeyAccepted / retireSignedPreKeys / lastSignedPreKeyAcceptedAt, across save / load
+///  - preKeysAnswered / retireSignedPreKeys / lastSignedPreKeyAcceptedAt, across save / load
 library;
 
 import 'dart:convert';
@@ -20,10 +21,12 @@ import 'dart:typed_data';
 import 'package:dart_signal_protocol/dart_signal_protocol.dart';
 import 'package:test/test.dart';
 
-DateTime _now = DateTime.utc(2026, 12, 1, 12);
+import 'signal_device.dart' show setTestTime;
 
-SignalProtocolService _service() => SignalProtocolService(
-    identityStore: InMemoryVerifiedIdentityStore(), clock: () => _now);
+final DateTime _start = DateTime.utc(2026, 12, 1, 12);
+
+SignalProtocolService _service() =>
+    SignalProtocolService(identityStore: InMemoryVerifiedIdentityStore());
 
 String _hex(List<int> b) =>
     b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
@@ -34,11 +37,14 @@ void main() {
   final key = Uint8List(32)..fillRange(0, 32, 5);
 
   setUp(() async {
-    _now = DateTime.utc(2026, 12, 1, 12);
+    setTestTime(_start);
     dir = await Directory.systemTemp.createTemp('dsp_store_');
     path = '${dir.path}/store.bin';
   });
-  tearDown(() => dir.delete(recursive: true));
+  tearDown(() {
+    TrustedTime.reset();
+    return dir.delete(recursive: true);
+  });
 
   group('loadSessionStore never reads plaintext', () {
     test('a plaintext JSON store planted on disk is not loaded', () async {
@@ -51,7 +57,8 @@ void main() {
       }));
 
       final s = _service()..setStoreEncryptionKey(key);
-      await s.loadSessionStore(path);
+      expect((await s.loadSessionStore(path)).status,
+          SessionStoreStatus.cannotBeOpened);
       expect(s.hasIdentityKey, isFalse);
     });
 
@@ -61,7 +68,7 @@ void main() {
       expect(await a.saveSessionStore(path), isTrue);
 
       final s = _service();
-      await s.loadSessionStore(path);
+      expect((await s.loadSessionStore(path)).status, SessionStoreStatus.noKey);
       expect(s.hasIdentityKey, isFalse);
     });
 
@@ -72,7 +79,8 @@ void main() {
 
       final s = _service()
         ..setStoreEncryptionKey(Uint8List(32)..fillRange(0, 32, 6));
-      await s.loadSessionStore(path);
+      expect((await s.loadSessionStore(path)).status,
+          SessionStoreStatus.cannotBeOpened);
       expect(s.hasIdentityKey, isFalse);
     });
 
@@ -82,33 +90,40 @@ void main() {
       expect(await a.saveSessionStore(path), isTrue);
 
       final s = _service()..setStoreEncryptionKey(key);
-      await s.loadSessionStore(path);
+      expect(
+          (await s.loadSessionStore(path)).status, SessionStoreStatus.loaded);
       expect(s.identityPublicKey, a.identityPublicKey);
     });
   });
 
   group('signed-prekey retirement', () {
+    final accepted2 = _start.add(const Duration(days: 7));
+    void after(int days) => setTestTime(accepted2.add(Duration(days: days)));
+    final Matcher isAccepted2 = predicate<DateTime?>(
+        (at) => at!.difference(accepted2).inSeconds == 0, 'accepted then');
+
     Future<SignalProtocolService> twoKeys() async {
       final s = _service()..setStoreEncryptionKey(key);
       await s.generateIdentityKeyPair();
       await s.generateSignedPreKey(1);
-      s.markSignedPreKeyAccepted(1, _now);
-      _now = _now.add(const Duration(days: 7));
+      await s.preKeysAnswered(signedPreKeyId: 1, accepted: true);
+      setTestTime(accepted2);
       await s.generateSignedPreKey(2);
-      s.markSignedPreKeyAccepted(2, _now);
+      await s.preKeysAnswered(signedPreKeyId: 2, accepted: true);
       return s;
     }
 
     test('a superseded key goes 30 days after the next one was accepted',
         () async {
       final s = await twoKeys();
-      final accepted2 = _now;
-      expect(s.lastSignedPreKeyAcceptedAt!.isAtSameMomentAs(accepted2), isTrue);
+      expect(s.lastSignedPreKeyAcceptedAt, isAccepted2);
 
-      expect(s.retireSignedPreKeys(accepted2.add(const Duration(days: 29))), 0);
+      after(29);
+      expect(await s.retireSignedPreKeys(), 0);
       expect(s.signedPreKeyPublicKey(1), isNotNull);
 
-      expect(s.retireSignedPreKeys(accepted2.add(const Duration(days: 31))), 1);
+      after(31);
+      expect(await s.retireSignedPreKeys(), 1);
       expect(s.signedPreKeyPublicKey(1), isNull);
       expect(s.signedPreKeyPublicKey(2), isNotNull,
           reason: 'the current key is never retired');
@@ -116,20 +131,21 @@ void main() {
 
     test('the timers survive a save / load', () async {
       final s = await twoKeys();
-      final accepted2 = _now;
       expect(await s.saveSessionStore(path), isTrue);
 
       final r = _service()..setStoreEncryptionKey(key);
       await r.loadSessionStore(path);
-      expect(r.lastSignedPreKeyAcceptedAt!.isAtSameMomentAs(accepted2), isTrue);
-      expect(r.retireSignedPreKeys(accepted2.add(const Duration(days: 31))), 1);
+      expect(r.lastSignedPreKeyAcceptedAt, isAccepted2);
+      after(31);
+      expect(await r.retireSignedPreKeys(), 1);
       expect(r.signedPreKeyPublicKey(1), isNull);
       expect(r.signedPreKeyPublicKey(2), isNotNull);
     });
 
     test('a retired key is gone from the store on disk', () async {
       final s = await twoKeys();
-      expect(s.retireSignedPreKeys(_now.add(const Duration(days: 31))), 1);
+      after(31);
+      expect(await s.retireSignedPreKeys(), 1);
       expect(await s.saveSessionStore(path), isTrue);
 
       final r = _service()..setStoreEncryptionKey(key);
@@ -139,8 +155,10 @@ void main() {
 
     test('a key accepted again is current, not superseded', () async {
       final s = await twoKeys();
-      s.markSignedPreKeyAccepted(1, _now); // the server took key 1 back
-      expect(s.retireSignedPreKeys(_now.add(const Duration(days: 31))), 1);
+      // The server took key 1 back.
+      await s.preKeysAnswered(signedPreKeyId: 1, accepted: true);
+      after(31);
+      expect(await s.retireSignedPreKeys(), 1);
       expect(s.signedPreKeyPublicKey(1), isNotNull);
       expect(s.signedPreKeyPublicKey(2), isNull);
     });

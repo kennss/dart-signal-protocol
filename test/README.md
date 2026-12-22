@@ -2,9 +2,9 @@
 
 Unit and integration tests for every module:
 
-- `x25519_test.dart` — X25519 DH and Ed25519 ↔ X25519 conversion
+- `x25519_test.dart` — X25519 DH and Ed25519 → X25519 conversion of a private key
 - `primitives/wycheproof_test.dart` — the Wycheproof edge cases (Ed25519, X25519,
-  HKDF-SHA256, HMAC-SHA256, Ed25519 → X25519), vectors and their source in
+  HKDF-SHA256, HMAC-SHA256), vectors and their source in
   `fixtures/wycheproof/`
 - `hkdf_test.dart` — SHA-256 (NIST vectors), HMAC-SHA256 (RFC 4231 cases
   1-7), HKDF (RFC 5869 cases 1-3, PRK and OKM), the buffers HKDF wipes
@@ -68,12 +68,38 @@ Unit and integration tests for every module:
 - `certified_identity_test.dart` — `decryptMessage(certifiedIdentityKey:)`:
   a foreign identity is refused before any prekey is used and never moves a
   session (active or archived)
+- `signal_state_store_test.dart` — the service over a state store: commits that
+  fail before or after they were written, a process killed at every commit,
+  operations at the same time, `close()`, and a random model of traffic, faults
+  and restarts
+- `service_operations_test.dart` — operations that are not about one message:
+  failed commits, `clearIdentity()` beside others, every malformed prekey bundle,
+  an identity store that cannot be read, the device a binding names, buffers of
+  the caller, `nextEpoch`
+- `state_store_contract_test.dart` — what an implementation of
+  `SignalStateStore` must do; copy `stateStoreContract()` for your own
+- `signal_limits_test.dart` — the limits, base keys in other spellings, ages by
+  two clocks, skipped keys, records that do not parse
+- `session_cleanup_test.dart` — `deleteSession`, `clearAllSessions`, archives
+  whose hour is over, purged identities
+- `one_time_prekey_batches_test.dart` — uploads: accepted, refused, without an
+  answer; replaced one-time prekeys
+- `identity_admission_race_test.dart` — overlapping admissions, slow and failing
+  identity stores, the latch and the digest of the latched keys
+- `session_store_file_test.dart` — the file: typed load results, never replaced
+  unread, saves one after another, temporary files, moving it into a state store
+- `v0_6_0_compat_test.dart` — a file and messages written by 0.6.0
+- `refused_message_state_test.dart` — a refused message changes nothing
+- `clear_identity_test.dart` — `clearIdentity()` leaves nothing of the account
+- `lanes_test.dart`, `trusted_time_test.dart` — the locks and the two clocks
 - `session_store_lifecycle_test.dart` — the store is never read as plaintext
   (no key, wrong key, planted JSON); signed-prekey retirement and its timers
   across save / load
 - `identity_binding_mandatory_test.dart` — a peer without a binding is refused
   on both paths and leaves nothing behind
-- `identity_test_support.dart` — shared helpers (not a test file)
+- `identity_test_support.dart`, `signal_device.dart`, `memory_state_store.dart` —
+  shared helpers (not test files): a party, a device over a state store that can
+  be restarted, a state store with faults
 
 ## Shared fixtures
 
@@ -88,6 +114,11 @@ b961b0d2b9fca5354b4e72af3de6c1dc8259552e1ed5c5838a63605d8dd0b49d  fixtures/seale
 Before a release, compare it with the app's copy
 (`shasum -a 256` on both files); when the app's vectors change, copy the file
 again and update the hash in the test and here.
+
+`fixtures/v0_6_0/store_and_messages.json` was written by the code of 0.6.0 (git
+`ea69c73`): the session-store files of two devices with their keys, what their
+identity stores held, and messages sent to them before and after the save. All
+keys in it are test keys. It cannot be made again byte for byte; do not edit it.
 
 Contributions of tests are highly welcomed — see
 [CONTRIBUTING.md](../CONTRIBUTING.md) for details.

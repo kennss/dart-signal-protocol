@@ -8,7 +8,8 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-12-09
-/// @lastUpdated 2026-12-10 (0.6.0, backport SnowChat f3d2573 F-14 and the F-09 fix: alreadySeen — a copy of an
+/// @lastUpdated 2026-12-22 (0.7.0: a message its state cannot open is refused again each time until refusalShown();
+///              time is TrustedTime). Earlier 2026-12-10 (0.6.0, backport SnowChat f3d2573 F-14 and the F-09 fix: alreadySeen — a copy of an
 ///              opened message vs a message the state cannot open, reported once; the base-key retention is 16 days
 ///              by default (2 x the largest Sealed Sender window), a replay at +47 h, +49 h and +15 days is still a
 ///              duplicate). Earlier 2026-12-09
@@ -28,16 +29,15 @@ import 'package:dart_signal_protocol/dart_signal_protocol.dart';
 import 'package:test/test.dart';
 
 import 'identity_test_support.dart';
+import 'signal_device.dart' show setTestTime;
 
 const _devA = '0a0a0a0a-0000-4000-8000-00000000000a';
 const _devB = '0b0b0b0b-0000-4000-8000-00000000000b';
 
-/// The test clock (UTC); every party of a test reads it.
-DateTime _now = DateTime.utc(2026, 12, 1, 12);
+final DateTime _start = DateTime.utc(2026, 12, 1, 12);
 
 Future<TestParty> _peer(int seedByte, String deviceId) async {
-  final p = await TestParty.create(
-      seedByte: seedByte, deviceId: deviceId, clock: () => _now);
+  final p = await TestParty.create(seedByte: seedByte, deviceId: deviceId);
   p.signal.setLocalIdentityBinding(p.localBinding(epoch: 1000));
   return p;
 }
@@ -84,6 +84,18 @@ final _isDuplicate = throwsA(isA<DuplicatePreKeyMessageException>()
 final _isLostOnce = throwsA(isA<DuplicatePreKeyMessageException>()
     .having((e) => e.alreadySeen, 'alreadySeen', isFalse));
 
+/// The refusal [to] gives for [enc] of [from].
+Future<RefusedFirstMessage> _refusalOf(
+    TestParty to, TestParty from, Map<String, dynamic> enc,
+    {SignalProtocolService? via}) async {
+  try {
+    await _recv(to, from, enc, via: via);
+  } on DuplicatePreKeyMessageException catch (e) {
+    return e.refusal!;
+  }
+  fail('it opened');
+}
+
 /// [enc] with one bit of its Double Ratchet ciphertext flipped (the last hex
 /// character) — the same prekey message header, a body nobody can open.
 Map<String, dynamic> _tampered(Map<String, dynamic> enc) {
@@ -100,7 +112,8 @@ Map<String, dynamic> _tampered(Map<String, dynamic> enc) {
 }
 
 void main() {
-  setUp(() => _now = DateTime.utc(2026, 12, 1, 12));
+  setUp(() => setTestTime(_start));
+  tearDown(TrustedTime.reset);
 
   group('a replayed prekey message never makes a new session', () {
     test('replay while the session is active: duplicate', () async {
@@ -189,8 +202,8 @@ void main() {
       expect(await _recv(bob, alice, m1), 'first');
       await bob.signal.archiveSession(alice.peerId, _devA);
 
-      _now = _now.add(const Duration(hours: 2));
-      // Saving purges archives past their 1 h TTL.
+      setTestTime(_start.add(const Duration(hours: 2)));
+      await bob.signal.sweep(); // the archive is past its hour
       expect(await bob.signal.saveSessionStore('${dir.path}/s.bin'), isTrue);
 
       final m2 = await _send(alice, bob, 'second');
@@ -212,7 +225,7 @@ void main() {
       expect(await bob.signal.saveSessionStore(path), isTrue);
 
       final restarted =
-          SignalProtocolService(identityStore: bob.store, clock: () => _now)
+          SignalProtocolService(identityStore: bob.store)
             ..setStoreEncryptionKey(key);
       await restarted.loadSessionStore(path);
       await expectLater(_recv(bob, alice, m1, via: restarted), _isDuplicate);
@@ -244,7 +257,7 @@ void main() {
         expect(await _recv(bob, alice, m1), 'first');
         await bob.signal.deleteSession(alice.peerId, _devA);
 
-        _now = _now.add(age);
+        setTestTime(_start.add(age));
         await expectLater(_recv(bob, alice, m1), _isDuplicate);
       });
     }
@@ -259,7 +272,7 @@ void main() {
       expect(await _recv(bob, alice, m1), 'first');
       await bob.signal.deleteSession(alice.peerId, _devA);
 
-      _now = _now.add(const Duration(days: 17));
+      setTestTime(_start.add(const Duration(days: 17)));
       expect(await _recv(bob, alice, m1), 'first');
     });
   });
@@ -275,7 +288,8 @@ void main() {
 
     test(
         'a message under a known base key that its state cannot open is '
-        'reported once, then a plain duplicate; the live state is intact',
+        'refused each time until it was shown, then a plain duplicate; the '
+        'live state is intact',
         () async {
       final (alice, bob) = await _aliceBob();
       await _connect(alice, bob);
@@ -284,8 +298,11 @@ void main() {
       expect(second['messageType'], 2);
       final tampered = _tampered(second);
       await expectLater(_recv(bob, alice, tampered), _isLostOnce);
+      await expectLater(_recv(bob, alice, tampered), _isLostOnce,
+          reason: 'nothing was shown yet');
+      await bob.signal.refusalShown(await _refusalOf(bob, alice, tampered));
       await expectLater(_recv(bob, alice, tampered), _isDuplicate,
-          reason: 'shown once: the second copy is a plain duplicate');
+          reason: 'shown once: a later copy is a plain duplicate');
       expect(await _recv(bob, alice, second), 'two',
           reason: 'the live state was left intact');
     });
@@ -304,9 +321,14 @@ void main() {
       expect(await bob.signal.saveSessionStore(path), isTrue);
 
       final restarted =
-          SignalProtocolService(identityStore: bob.store, clock: () => _now)
+          SignalProtocolService(identityStore: bob.store)
             ..setStoreEncryptionKey(key);
       await restarted.loadSessionStore(path);
+      // A crash before it was shown costs nothing.
+      await expectLater(
+          _recv(bob, alice, tampered, via: restarted), _isLostOnce);
+      await restarted.refusalShown(
+          await _refusalOf(bob, alice, tampered, via: restarted));
       await expectLater(
           _recv(bob, alice, tampered, via: restarted), _isDuplicate);
     });

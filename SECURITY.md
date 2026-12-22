@@ -27,6 +27,7 @@ All audits to date have been **internal**. No external third-party firm audit ha
 
 | Date | Scope | Performed by | Result |
 |------|-------|--------------|--------|
+| 2026-12-22 | Whole library, from zero (findings L-01 to L-31), and the new 1:1 session layer of 0.7.0 | Internal | The 1:1 state had no owner: operations changed memory between awaits and the file was written when the caller thought of it, so overlapping operations, overlapping saves and crashes could use a message key twice, bring an older identity record back or leave sessions that no longer worked. Resolved in 0.7.0: one commit per operation over a `SignalStateStore`, locks in one order, saves one after another, a file that cannot be read is never replaced. Also resolved: a base key in another spelling was not recognised; `deleteSession` left sessions that still opened; `clearAllSessions` forgot the base keys; an identity-store failure read as "nothing to purge"; a server could push the identity epoch to its end; limits for what one account can make this device keep; ages that one wrong clock could cut short. Not resolved, because they need a new protocol version: R-2, R-11, and that a binding cannot be known to be the latest (M-3). |
 | 2026-12-10 | 0.6.0 backport (library vs. SnowChat `46dcacd..61d016d` — Sealed Sender v3 — and the SnowChat 2026-12-10 security report F-08..F-11, F-14, F-20, F-31) | Internal (AI-assisted) | Backported: Sealed Sender v3 (static layer — a certificate alone no longer lets anyone seal in its account's name; contexts checked; windows per context; expiry at the receive time), Double Ratchet copy detection (copies were turned into decrypt failures that callers answered with session resets), evicted skipped keys, F-14 per-base-key digests, one-time prekey spent only after decrypt in one synchronous step, no directory lookup on receive, opened journal, failure attribution, the identity private key kept inside the service. Library-side fixes of the report: `markConsumed` propagates a store failure and the store is a required argument (F-08), base-key retention derived from the window (48 h < 8 days; F-09), opened-journal byte cap and 8-day lifetime (F-11), expiry time clamped to [timestamp - skew, now] (F-20), hand-rolled SHA-256 / HMAC replaced by `package:crypto` (F-31, partly). Not in this release: F-29 (R-2 below). |
 | 2026-12-09 | Backport review, first part — released in 0.6.0 (library vs. the SnowChat reference after 2026-11-23, its 2026-11-30 security review) | Internal (AI-assisted) | Backported: prekey replays refused by base key (an OPK-less first message could be replayed into a new session), sessions tried only for the certified sender identity, retirement of superseded signed-prekey private keys, no plaintext session-store load (a file that did not decrypt was read as plaintext JSON on the first load of a process), Sealed Sender replay cache filled only after the inner decrypt. Found during the port and fixed before release: a replay checked against a known base key could leave the live session advanced by one DH ratchet step (the rollback landed in a copy of the session list). |
 | 2026-11-23 | 0.4.0 backport review (library vs. the SnowChat reference after 2026-11-10) | Internal (AI-assisted) | Found that the signed-prekey signature, the sender certificate and Sender Key messages were verified with plain TweetNaCl (accepting S ≥ L and small-order keys) while the reference refuses both — fixed with `verifyEd25519Strict`. Backported: mandatory bindings (TOFU first-contact substitution closed), pinned Sealed Sender keys (SnowChat SC-06), Sender Key v4 (context binding, signed header, one read per key), removal of the plaintext retry log. |
@@ -52,23 +53,27 @@ These MUST hold at all times. Violations are security bugs:
 6. **The certificate names the key that sealed**: unseal accepts an envelope only when the certificate (strictly signed by a pinned key, not expired at the clamped receive time) names the identity key the static layer proved, the context is the expected one and the timestamp is in (0, 2^53) and within its context's window — all before the inner ciphertext is handed out. Every failure is one opaque error with no side effect.
 7. **Consumed records are the caller's, and only for attributed outcomes**: `unseal` never records; the caller records with `markConsumed` (a required `ConsumedEnvelopeStore`) only outcomes that are final and attributed to the certificate's account, and acknowledges only after the record was written — `markConsumed` fails when it was not.
 8. **Fail-closed on a missing or bad signed-prekey signature**: `createSession` refuses a bundle without the Ed25519 identity key or whose signed prekey does not verify (strictly), before identity admission or X3DH.
-9. **No plaintext session store, either way**: `saveSessionStore` skips the write if no encryption key is installed (rather than write identity + ratchet material in the clear), and `loadSessionStore` loads nothing without a key and refuses a file that does not decrypt under it — a plaintext store is never read.
-10. **Identity admission before key material is used, always**: an identity store is required; bundles are admitted before X3DH; PreKey messages are admitted before any signed / one-time prekey is read or consumed. A peer without a valid binding is refused (`bindingRequired` / `downgrade`) and nothing is recorded for it — there is no TOFU path.
+9. **No plaintext session-store file, either way, and none is lost**: `saveSessionStore` writes nothing if no encryption key is installed, and `loadSessionStore` loads nothing without a key and refuses a file that does not decrypt under it — a plaintext file is never read. A file that this service neither loaded nor wrote is never replaced. Saves run one after another, each through a temporary file renamed over the target. (A `SignalStateStore` gets the values in the clear: the database must be encrypted.)
+10. **Identity admission before key material is used, always**: an identity store is required; bundles are admitted before X3DH; PreKey messages are admitted before any signed / one-time prekey is read or consumed, and the identity they prove is recorded only once the message opened. A peer without a valid binding is refused (`bindingRequired` / `downgrade`) and nothing is recorded for it — there is no TOFU path.
 11. **Binding verification is fail-closed and never throws**: account key 32 B, canonical, not small-order; account key derives the peer id (constant time); canonical signature scalar (S < L); lowercase-UUID device id; 0xFF-prefixed fixed-length message, so no UTF-8 string signer can produce a valid binding.
 12. **Latch never decreases and survives `remove()`**: a peer that once proved a binding can never be accepted unbound again; an epoch below the latch (or the same epoch for different keys) is rejected.
-13. **Bound sessions only**: sessions (active and archived) whose recorded remote identity key differs from a bound peer's key — or that recorded none — are purged before encrypt / decrypt and never used.
+13. **Bound sessions only**: sessions (active, archived and kept under a base key) whose recorded remote identity key differs from a bound peer's key — or that recorded none — are purged before encrypt / decrypt and never used. When the identity store cannot be read, nothing is encrypted or decrypted (`identityStoreTransientCode`).
 14. **Strict Ed25519 for every trust decision**: identity bindings, signed prekeys, sender certificates and Sender Key messages are verified with a canonical scalar (S < L) under a canonical, non-small-order key (`verifyEd25519Strict`). Plain `VerifyKey.verify` is never used to decide trust.
 15. **Sealed Sender keys come from the build**: `SealedSenderService` verifies certificates only against the `trustedServerKeys` it was constructed with (non-empty, strict keys, copied); the library never accepts a key from the network.
 16. **Sender Key messages are bound and read once**: the v4 signature covers the caller's 32-byte binding, the version, chain id and iteration, and the ciphertext; a message key is dropped once it has read its message; a failed read changes no stored key.
-17. **Plaintext in the session store only through the opened journal**: the store holds key material and ratchet state, plus — only when the caller asks for it with `keepOpenedAs` — the opened journal: plaintexts of messages opened but not yet committed, encrypted with the rest of the store, bounded by `OpenedJournalLimits` (2,000 entries, 4 MiB, 8 days by default) and dropped by `forgetOpened` (R-6). The 0.3.x retry log of sent plaintexts is gone.
+17. **Plaintext in the stored state only through the opened journal**: the state holds key material and ratchet state, plus — only when the caller asks for it with `keepOpenedAs` — the opened journal: plaintexts of messages opened but not yet committed, bounded by `OpenedJournalLimits` (2,000 entries, 4 MiB, 8 days by default) and dropped by `forgetOpened` (R-6). The 0.3.x retry log of sent plaintexts is gone.
 18. **Certified identity only**: given a `certifiedIdentityKey`, `decryptMessage` tries only sessions whose recorded remote identity key equals it (constant time; active, archived and retained), and refuses a prekey message whose X3DH identity differs before identity admission or any prekey is touched.
-19. **A base key makes one session**: a prekey message whose base key already made a session (within the base-key retention — at least twice the largest Sealed Sender window, 16 days by default) is opened by that state only; one it cannot open is a `DuplicatePreKeyMessageException` and changes no session — no new session, and the live session is restored when the attempt fails. The only state it changes is the message's digest, remembered under the base key so it is reported once (R-7).
-20. **Superseded signed prekeys die**: the private key of a signed prekey superseded by an accepted newer one is deleted by `retireSignedPreKeys` 30 days later, and leaves the store on the next save.
+19. **A base key makes one session**: a prekey message whose base key already made a session (within the base-key retention — at least twice the largest Sealed Sender window, 16 days by default) is opened by that state only; one it cannot open is a `DuplicatePreKeyMessageException` and changes no session — no new session, and the live session is restored when the attempt fails. The only state it changes is the message's digest, remembered under the base key: such a message is refused the same way each time until the caller says it was shown (`refusalShown`). A base key is recognised by its bytes and by the curve point it names, so another spelling of the same point is the same base key. `archiveSession`, `deleteSession` and `clearAllSessions` keep the hashes; `clearIdentity` and `bindIdentity` with another identity do not (a first message for the old identity cannot open under the new one).
+20. **Superseded signed prekeys die**: the private key of a signed prekey superseded by an accepted newer one is deleted by `retireSignedPreKeys` / `sweep` 30 days later (measured as in 27).
 21. **A copy is never a failure**: a message a session already opened is a `DuplicateMessageException` (or `DuplicatePreKeyMessageException(alreadySeen: true)`), detected before any state moves; no trial loop turns it into "no session could decrypt", and a session never ratchets with one of the peer's earlier keys.
-22. **A one-time prekey is spent by a message that decrypts**: the session derived from a prekey message is kept, and its one-time prekey removed, only after the first message decrypted; base-key check, prekey read, decrypt, prekey spend and base-key record run in one synchronous step.
+22. **A one-time prekey is spent by a message that decrypts**: the session derived from a prekey message is kept, and its one-time prekey removed, only after the first message decrypted; session, base key, prekey and (if asked for) the plaintext are written in one commit, and nothing else uses the prekeys between the read and that commit.
 23. **No network on receive**: `decryptMessage` and `attributeFailure` never call out; a prekey message without an embedded binding is refused.
-24. **No getter hands out the identity private key**: Sealed Sender uses a `SealingIdentity` (public key + DH); the service returns the private key only once, from `generateIdentityKeyPair` (for the caller's backup), and writes it only to the encrypted session store; `seal` refuses an identity that is not the certificate's.
+24. **No getter hands out the identity private key**: Sealed Sender uses a `SealingIdentity` (public key + DH); the service returns the private key only once, from `generateIdentityKeyPair` (for the caller's secure storage) and from `loadSessionStore` when a file is moved into a state store, and writes it only to the encrypted session-store file, never to a `SignalStateStore`; `seal` refuses an identity that is not the certificate's.
 25. **No home-made hash or MAC**: SHA-256 and HMAC-SHA256 come from `package:crypto`; the library's own HKDF is checked against RFC 5869, and HMAC against RFC 4231.
+26. **Commit before use**: with a `SignalStateStore`, `encryptMessage` returns a ciphertext, and `decryptMessage` a plaintext, only after `apply` returned for the whole step. Memory changes only after the commit. After a commit whose outcome is unknown, the records are read again before they are used.
+27. **Two clocks**: a record is dated with the later of the device's and the server's time, an age is measured with the earlier. Nothing is deleted by age before `TrustedTime.sawServer` was called in the run.
+28. **One account cannot fill the device**: `SignalLimits` bounds sessions, archived sessions, kept states, skipped keys and base keys per account, and kept states per device. Over a limit of kept states the oldest go, their base keys stay known; past 2,000 base keys new first messages of that account are refused.
+29. **A failure of this device is not a failure of a message**: `SignalStoreUnavailable`, `SignalNotReady` and `identityStoreTransientCode` change nothing and are never put on the sender.
 
 ---
 
@@ -91,7 +96,7 @@ These are the risks the library cannot, on its own, eliminate. Addressing them i
 
 **Scope.** Any caller that invokes `DoubleRatchetSession.decrypt()` directly, bypassing `SignalProtocolService`.
 
-**Mitigation (if you use `SignalProtocolService`).** The service layer wraps every decrypt in [`SignalProtocolService._trialDecrypt`](lib/src/signal_protocol_service.dart), which snapshots via `toJson()` and restores on failure. Archived sessions (1-hour TTL) catch in-flight messages after session reset via `_tryDecryptFromArchive`. **Callers of `SignalProtocolService` are protected by default.**
+**Mitigation (if you use `SignalProtocolService`).** [`SignalProtocolService`](lib/src/signal_protocol_service.dart) runs every attempt on a copy of the session, which takes its place only after the message opened and the new state was stored. **Callers of `SignalProtocolService` are protected by default.**
 
 **Mitigation (if you use `DoubleRatchetSession` directly).** Implement the same pattern:
 
@@ -112,24 +117,24 @@ try {
 
 **Description.** Since 0.6.0 the library keeps no replay cache of its own. `SealedSenderService` requires a `ConsumedEnvelopeStore`; the caller checks `isConsumed(envelope)` before `unseal` and records with `markConsumed(unsealed)`. A record lives until the envelope's timestamp plus its context's window (8 days for 1:1 / group, 5 minutes for calls) — after that the window refuses the envelope anyway. `InMemoryConsumedEnvelopeStore` loses its records on restart: with it, an envelope captured earlier can be re-delivered after a restart, within its window, and unsealed again.
 
-**Impact of a re-delivery that passes the record check.** The layers below still refuse it: the Double Ratchet reports a copy (`DuplicateMessageException`, the plaintext from the opened journal if the result was never stored), a prekey message meets its base key (`DuplicatePreKeyMessageException`, retention ≥ 2 x the window), a Sender Key v4 message key reads once. Effects the caller re-applies from `openedFor` must be idempotent.
+**Impact of a re-delivery that passes the record check.** The layers below still refuse it: the Double Ratchet reports a copy (`DuplicateMessageException`; `openedFor`, asked before, has the plaintext if the result was never stored), a prekey message meets its base key (`DuplicatePreKeyMessageException`, retention ≥ 2 x the window), a Sender Key v4 message key reads once. Effects the caller re-applies from `openedFor` must be idempotent.
 
 **Caller contract — the receive order** (README "Receiving a sealed message"):
 
 1. `isConsumed(envelope)` -> drop and acknowledge.
 2. `unseal` -> on rejection acknowledge; nothing in anyone's name, **no record** (the sender is unknown; recording would let forged senders fill the store).
-3. `decryptMessage(..., keepOpenedAs: unsealed.recordKey)`; on a copy use `openedFor(recordKey)` if it returns a plaintext, else drop the copy.
+3. `openedFor(recordKey)`: a plaintext here is one an earlier delivery opened and nobody stored — go to 4 with it, without decrypting. It is asked **before** the decrypt, because a copy older than the session's last 5 ratchet turns is reported as a failure, not as a copy. Else `decryptMessage(..., keepOpenedAs: unsealed.recordKey)`; drop a copy. Without a `SignalStateStore`, save the file before 4.
 4. Commit the effect durably and idempotently, then `forgetOpened(recordKey)` — on **every** terminal branch, including "refused after decrypt" (F-10, F-11).
 5. `await markConsumed(unsealed)` — only for an outcome that is final **and** attributed (decrypted, or a failure `attributeFailure` returned true for, handled).
 6. Acknowledge **only after step 5 completed**; if it failed, do not acknowledge (F-08).
 
-**Storage notes for implementers.** Store a keyed tag of the sender (an HMAC under a device key), not the sender id; cap records per sender, never globally — and never below what an honest sender sends within the window (R-7); keep each record until `expiresAtMs` (exclusive: consumed while `expiresAtMs > now`); persist the record before the acknowledgement. A transient identity-store failure (`identityStoreTransientCode`) is neither acknowledged nor recorded.
+**Storage notes for implementers.** Store a keyed tag of the sender (an HMAC under a device key), not the sender id; cap records per sender, never globally — and never below what an honest sender sends within the window (R-7); keep each record until `expiresAtMs` (exclusive: consumed while `expiresAtMs > now`); persist the record before the acknowledgement. A failure of this device (`identityStoreTransientCode`, `SignalStoreUnavailable`, `SignalNotReady`) is neither acknowledged nor recorded.
 
 **Status.** Contract documented; the durable store is the caller's. Calls with the in-memory store are bounded by their 5-minute window (R-5).
 
 ### R-1 — Prekey replay protection depends on the transport's freshness window and on `certifiedIdentityKey`
 
-**Description.** The base key of an incoming prekey message is kept for `baseKeyRetention` from the session it made — by default twice the largest Sealed Sender window (16 days), and never less (a shorter value is refused). Past that, a replay of a first message without a one-time prekey derives a new session again. Sealed Sender bounds the window (the envelope's timestamp within 8 days of now for 1:1, either direction: at most 16 days after first arrival). A transport without such a window must bound it itself. Separately, the certified-identity check (invariant 18) only runs when the caller passes `certifiedIdentityKey`.
+**Description.** The base key of an incoming prekey message is kept for `baseKeyRetention` from the session it made — by default twice the largest Sealed Sender window (16 days), and never less (a shorter value is refused). It is kept across restarts only as well as the state is: with the session-store file, what was not saved is not known after a crash. Past that, a replay of a first message without a one-time prekey derives a new session again. Sealed Sender bounds the window (the envelope's timestamp within 8 days of now for 1:1, either direction: at most 16 days after first arrival). A transport without such a window must bound it itself. Separately, the certified-identity check (invariant 18) only runs when the caller passes `certifiedIdentityKey`.
 
 **Mitigation.** Use Sealed Sender with the same `SealedTimeWindows` given to both services, or refuse prekey messages older than half the retention in your transport. Pass the certificate's `senderIdentityKey` on every sealed message; `null` is only for a transport that authenticates no identity key (the argument is required, so it is never left out by accident).
 
@@ -144,8 +149,11 @@ try {
 | Server substitutes a peer's bundle (send side) | ✅ `signatureInvalid` / `accountKeyMismatch` |
 | Server swaps the X3DH header identity key of a PreKey message | ✅ signature is verified over the header key, before prekeys are touched |
 | Server strips a peer's binding (first contact or later) | ✅ `bindingRequired` / `downgrade` |
-| Server replays an older, validly signed binding | ✅ `epochRegression` |
+| Server replays an older, validly signed binding to a device that accepted a newer one | ✅ `epochRegression` |
+| Server hands an older, validly signed binding to a device that never met the newer one | ❌ accepted: nothing tells a device which binding is the latest. Only the holder of the older install's keys can read what is sent to it. Needs a new protocol version |
+| Two bindings signed with the same epoch, after `remove(peer)` | ✅ if the store implements `readLatchKeys` / `writeLatchKeys`; ❌ otherwise |
 | Server hands out a peer id whose account key it controls (wrong id) | ❌ the id is the trust root — verify it out of band (`pinAccountKey`, Safety Numbers) |
+| A malicious contact binds another person's public device keys to its own account | ❌ accepted: see R-11 |
 | Account-key compromise (leaked recovery phrase) | ❌ an attacker can sign new bindings; surfaced only as a `deviceKeysChanged` notice |
 | Integrator persists the latch unreliably | ❌ the downgrade check for a known peer degrades to `bindingRequired` only — still refused, but an older binding could be replayed; the latch MUST be persisted durably |
 
@@ -167,7 +175,7 @@ try {
 
 **Mitigation.** Use Sealed Sender v3 and pass the certificate's identity key on every message.
 
-**Status.** Deliberately not in 0.6.0, so 0.6.0 stays byte-identical to the SnowChat v3 deployment and the shared vectors prove interop. Planned as one coordinated "DR message v2" (AD bound into the message key or the bound header, a version field, sessions reset) in the SnowChat app and library 0.7.0, before the external audit.
+**Status.** Not in 0.7.0, which keeps the wire format of 0.6.0. Planned as one coordinated "DR message v2" (AD bound into the message key or the bound header, a version field, sessions reset) in a later release, before the external audit.
 
 ### R-3 — Constant time and wiping below the library (F-31)
 
@@ -195,7 +203,7 @@ try {
 
 ### R-6 — The opened journal keeps plaintexts at rest
 
-**Description.** With `decryptMessage(keepOpenedAs:)` the plaintext of each opened message is kept in the session store until the caller's `forgetOpened` (or the journal's lifetime / caps). It is encrypted with the store key like the rest of the store, and wiped from memory when dropped, but a device extraction with the store key reads whatever the journal still holds.
+**Description.** With `decryptMessage(keepOpenedAs:)` the plaintext of each opened message is kept in the state store (or the session-store file) until the caller's `forgetOpened` (or the journal's lifetime / caps). It is as well encrypted as the store is, and wiped from memory when dropped, but a device extraction with the store's key reads whatever the journal still holds — and whatever the database keeps of deleted rows (SQLite: `PRAGMA secure_delete`).
 
 **Mitigation.** Call `forgetOpened` on every terminal branch, right after the commit; keep `OpenedJournalLimits` small; do not pass `keepOpenedAs` if you commit in the same step.
 
@@ -203,7 +211,7 @@ try {
 
 ### R-7 — What the session layer cannot tell apart
 
-**Description.** (a) The Double Ratchet recognises a copy only within the session's current chain and its last 5 peer ratchet keys (as libsignal). A copy of an older message reaches the decrypt as a failure; with a consumed record dropped early (a per-sender cap below the sender's rate, a restart of an in-memory store) a server can re-deliver such an envelope within its window, and an attributed failure shows a false "lost" message in the sender's name — no plaintext, no reset. (b) Under a known base key a prekey message's digest is remembered before its ciphertext is authenticated, so that a message nobody can open is reported once (F-14). Whoever can send prekey messages under that base key — with Sealed Sender only the sender's identity-key holder, without it (`certifiedIdentityKey: null`) the relay — can make one false "lost" report per junk message, and 256 of them push real digests out (a real copy is then reported once more).
+**Description.** (a) The Double Ratchet recognises a copy only within the session's current chain and its last 5 peer ratchet keys (as libsignal). A copy of an older message reaches the decrypt as a failure; with a consumed record dropped early (a per-sender cap below the sender's rate, a restart of an in-memory store) a server can re-deliver such an envelope within its window, and an attributed failure shows a false "lost" message in the sender's name — no plaintext, no reset. With the opened journal (`openedFor` asked first) a copy whose result was not stored yet is found before that. (b) Under a known base key a prekey message's digest is remembered before its ciphertext is authenticated, so that a message nobody can open is reported once (F-14; since 0.7.0 only after `refusalShown`). Whoever can send prekey messages under that base key — with Sealed Sender only the sender's identity-key holder, without it (`certifiedIdentityKey: null`) the relay — can make one false "lost" report per junk message, and 256 of them push out the digests of other refused messages (opened ones are kept apart). (c) A sender that crashed after it sent and before it stored its ratchet step uses the message key again for its next message: that new message is reported as a copy. The sender prevents it by storing before it sends. (d) A message more than 500 ahead ends a direction of a session (`MessageGapException`); the header that says so is not authenticated at that point.
 
 **Mitigation.** Durable consumed records kept for the whole window; Sealed Sender with the certificate's identity key on every message.
 
@@ -219,7 +227,7 @@ try {
 
 **Description.** pinenacl 0.6.0 accumulates the signature scalar in an `Int32List(64)` (TweetNaCl keeps it as `i64`). In `_modL`, `16 * x[i] * L[k]` can exceed 2^31 before it is stored, so it wraps and the carry is taken from the wrapped value. Measured (2026-12-16): with the largest clamped scalar about 0.04% of signatures are wrong; for keys derived from a seed (how `SigningKey(seed: …)` and this library make them) none in 10,000,000 sampled, largest stored value 2^30.83. A wrong signature fails verification (pinenacl and `verifyEd25519Strict`) — the effect is a signature that does not verify, not a forgery. Whether a wrong S reveals anything about the scalar has not been assessed.
 
-**Fix.** pinenacl **0.7.0** (pub.dev, released 2026-12-19): upstream merged the fix (https://github.com/ilap/pinenacl-dart/pull/25 — computed in a local integer; correct signatures byte-identical) together with R-10's (https://github.com/ilap/pinenacl-dart/pull/26). Reported in https://github.com/ilap/pinenacl-dart/issues/24. This package requires `pinenacl ^0.7.0` from the next release; its code is identical to the fork tag `v0.6.0+calidalab.2` (https://github.com/kennss/pinenacl-dart) that carried the fixes until then. An application on dart_signal_protocol 0.6.0 (which allows only `^0.6.0`) takes the fix with:
+**Fix.** pinenacl **0.7.0** (pub.dev, released 2026-12-19): upstream merged the fix (https://github.com/ilap/pinenacl-dart/pull/25 — computed in a local integer; correct signatures byte-identical) together with R-10's (https://github.com/ilap/pinenacl-dart/pull/26). Reported in https://github.com/ilap/pinenacl-dart/issues/24. This package requires `pinenacl ^0.7.0` since 0.7.0; its code is identical to the fork tag `v0.6.0+calidalab.2` (https://github.com/kennss/pinenacl-dart) that carried the fixes until then. An application on dart_signal_protocol 0.6.0 (which allows only `^0.6.0`) takes the fix with:
 
 ```yaml
 dependency_overrides:
@@ -234,13 +242,21 @@ The R-3 native backend removes the dependency on this code path.
 
 **Fix.** pinenacl **0.7.0** (upstream PR #26, see R-9): the carries are an arithmetic shift natively (floating-point division with floor under dart2js), the Salsa20 words go straight into an `Int32List(16)`. No `SDIV` on a secret value and no boxing remain in the AOT output; outputs are byte-identical to pinenacl 0.6.0 apart from the R-9 fix. Same requirement / `dependency_overrides` as R-9.
 
+### R-11 — A session names the device keys, not the accounts (unknown key-share)
+
+**Description.** An identity binding proves that the account signed the device keys, not that it holds them, and no peer id enters X3DH or the Double Ratchet's associated data. An account can therefore bind the public device keys of another account. (a) With an honest server: Bob writes to Mallory, who bound Alice's keys; Mallory passes the sealed envelope on, and it opens at Alice as a message from Bob to Alice. (b) With the server's help, Alice's answer to Bob is shown to Bob as written by Mallory. No plaintext reaches anyone who could not read it anyway and no text is invented; messages appear in the wrong conversation.
+
+**Mitigation.** Put the intended receiver's peer id into the plaintext payload and check it after opening. Compare Safety Numbers over account keys.
+
+**Status.** Not closed in 0.7.0: both peer ids have to enter the key derivation or the associated data, which changes the wire format. Binding the identity keys alone (R-2) does not close it; both belong in the same message version.
+
 ### A-2 — `SignalProtocolService` imports `dart:io`; Flutter Web builds fail
 
 **Description.** `saveSessionStore` / `loadSessionStore` use `dart:io`'s `File`. On Dart-to-JS compilation (Flutter Web), this fails.
 
 **Mitigation.** Use the lower-level classes (`DoubleRatchetSession`, `SenderKeyManager`, `X3DH`, `PreKeyGenerator`) directly and implement storage yourself; those modules do not import `dart:io`. `SealedSenderService` / `SenderCertificate` use 64-bit integer shifts for timestamps, which dart2js computes in 32 bits — not usable on Web as they stand.
 
-**Status.** Roadmap item "Platform-agnostic session-store adapter" will resolve this.
+**Status.** Since 0.7.0 the state can be kept in a `SignalStateStore`, which needs no file; the service still imports `dart:io` and `dart:isolate`. Roadmap.
 
 ### A-1 — HKDF `info` labels hardcoded to `SnowChat_*`
 
@@ -264,7 +280,8 @@ The R-3 native backend removes the dependency on this code path.
 
 | Version | Supported |
 |---------|-----------|
-| 0.6.x | Yes — current |
+| 0.7.x | Yes — current |
+| 0.6.x | Security fixes only (same wire format as 0.7.x) |
 | 0.4.x | Security fixes only (not interoperable with 0.6.x on Sealed Sender — envelope v1 vs v3) |
 | 0.3.x | Security fixes only (not interoperable with 0.4.x for groups — Sender Key v4 — and refused by 0.4.x peers when it publishes no binding) |
 | 0.2.x | No (cannot establish new sessions with 0.3.x+ — X3DH info change) |
@@ -286,8 +303,8 @@ The R-3 native backend removes the dependency on this code path.
 
 Ordered by priority:
 
-1. **Double Ratchet message v2 — identity keys in the associated data** (0.7.0, with SnowChat) — addresses [R-2](#r-2--the-double-ratchet-does-not-bind-the-identity-keys-f-29).
-2. **Platform-agnostic session-store adapter** — unblocks Flutter Web ([A-2](#a-2--signalprotocolservice-imports-dartio-flutter-web-builds-fail)).
+1. **Double Ratchet message v2 — identity keys and peer ids bound into the session** — addresses [R-2](#r-2--the-double-ratchet-does-not-bind-the-identity-keys-f-29) and [R-11](#r-11--a-session-names-the-device-keys-not-the-accounts-unknown-key-share).
+2. **`SignalProtocolService` without `dart:io`** — unblocks Flutter Web ([A-2](#a-2--signalprotocolservice-imports-dartio-flutter-web-builds-fail)).
 3. **Configurable HKDF info labels** — addresses [A-1](#a-1--hkdf-info-labels-hardcoded-to-snowchat_).
 4. **External third-party security audit** — scope TBD, pre-`1.0.0`; includes R-3.
 5. **`1.0.0`** — gated on (1)-(4). The package is on pub.dev since 0.6.0, published before the external audit; a 0.x minor version may break the wire format and the API.

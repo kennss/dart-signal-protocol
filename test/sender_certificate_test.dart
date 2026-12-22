@@ -3,7 +3,7 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-04-10
-/// @lastUpdated 2026-12-10 (0.6.0: verify(atMs:) judges the expiry at a given time; isFor() compares the
+/// @lastUpdated 2026-12-22 (exception types). Earlier 2026-12-10 (0.6.0: verify(atMs:) judges the expiry at a given time; isFor() compares the
 ///              certificate's identity key in constant time). Earlier 2026-11-23 (verify() takes the trusted key list;
 ///              toString() redaction; English-only comments; library directive). Earlier 2026-04-10
 ///
@@ -225,6 +225,18 @@ void main() {
         () => SenderCertificate.fromBytes(bytes),
         throwsArgumentError,
       );
+    });
+
+    test('an id that is not UTF-8 is an ArgumentError; an expiry no date has is a certificate like any other', () {
+      final bytes = _createTestCert(serverKey: serverSigningKey).toBytes();
+      for (final at in [1, 37]) {
+        expect(() => SenderCertificate.fromBytes(Uint8List.fromList(bytes)..[at] = 0xff), throwsArgumentError);
+      }
+      for (final first in [0x7f, 0x80]) {
+        final cert = SenderCertificate.fromBytes(Uint8List.fromList(bytes)..[105] = first);
+        expect(cert.toString(), contains(' ms'));
+        expect(() => cert.verify([Uint8List.fromList(serverSigningKey.verifyKey)]), throwsStateError);
+      }
     });
 
     test('snowchatId wrong length rejected on toBytes()', () {

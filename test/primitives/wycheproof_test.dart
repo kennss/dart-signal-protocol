@@ -1,6 +1,6 @@
 /// @file        wycheproof_test.dart
 /// @description The Wycheproof edge-case vectors against the library's primitives: Ed25519 verification
-///              (verifyEd25519Strict), X25519, HKDF-SHA256 and HMAC-SHA256, and the Ed25519 to X25519 public-key conversion
+///              (verifyEd25519Strict), X25519, HKDF-SHA256 and HMAC-SHA256
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-12-22
@@ -100,21 +100,5 @@ void main() {
       final tag = _hex(Uint8List.sublistView(mac, 0, (c.group['tagSize'] as int) ~/ 8));
       expect(tag == c.test['tag'], c.test['result'] == 'valid', reason: c.name);
     }
-  });
-
-  group('Ed25519 to X25519 public key', () {
-    test('known conversions match', () {
-      for (final c in _cases('ed25519_to_x25519_test.json').where((c) => c.test['result'] == 'valid')) {
-        expect(_hex(ed25519PublicKeyToX25519(_unhex(c.test['publicKey']))), c.test['convertedPublicKey'],
-            reason: c.name);
-      }
-    });
-
-    test('small-order and mixed-order keys are refused', () {
-      for (final c in _cases('ed25519_to_x25519_test.json').where((c) => c.test['result'] == 'invalid')) {
-        expect(() => ed25519PublicKeyToX25519(_unhex(c.test['publicKey'])), throwsArgumentError,
-            reason: '${c.name} ${c.flags}');
-      }
-    }, skip: 'Known gap: ed25519PublicKeyToX25519 converts any input. Nothing in the library calls it.');
   });
 }

@@ -3,7 +3,7 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-04-10
-/// @lastUpdated 2026-11-23 (English-only comments; library directive; analyzer clean). Earlier 2026-04-10
+/// @lastUpdated 2026-12-22 (exception types). Earlier 2026-11-23 (English-only comments; library directive; analyzer clean). Earlier 2026-04-10
 ///
 /// @functions
 ///  - Encrypt -> decrypt round-trip
@@ -99,8 +99,32 @@ void main() {
 
       expect(
         () => FileEncryptor.decryptFile(result.encryptedData, wrongKey),
-        throwsA(anything),
+        throwsStateError,
       );
+    });
+
+    test(
+        'data that is not the file fails with StateError, a key of another length with ArgumentError',
+        () async {
+      final result =
+          await FileEncryptor.encryptFile(Uint8List.fromList([1, 2, 3]));
+      final data = result.encryptedData;
+      for (final bad in [
+        Uint8List(0),
+        Uint8List.sublistView(data, 0, 24),
+        Uint8List.sublistView(data, 0, 30),
+        Uint8List.sublistView(data, 0, data.length - 1),
+        Uint8List.fromList(data)..last ^= 1,
+      ]) {
+        await expectLater(
+            FileEncryptor.decryptFile(bad, result.fileKey), throwsStateError,
+            reason: '${bad.length}');
+      }
+      for (final n in [0, 16, 31, 33]) {
+        await expectLater(
+            FileEncryptor.decryptFile(data, Uint8List(n)), throwsArgumentError,
+            reason: '$n');
+      }
     });
   });
 

@@ -8,7 +8,8 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-12-10
-/// @lastUpdated 2026-12-10 (created for 0.6.0)
+/// @lastUpdated 2026-12-22 (0.7.0: the kept plaintext is asked for before the decrypt; a load says what it did).
+///              Earlier 2026-12-10 (created for 0.6.0)
 ///
 /// @functions
 ///  - _DurableStore: a consumed-record store that outlives restarts (a database stand-in), writes can fail
@@ -91,7 +92,7 @@ class _Receiver {
   Future<void> restart() async {
     signal = SignalProtocolService(identityStore: party.store)
       ..setStoreEncryptionKey(Uint8List(32)..fillRange(0, 32, 5));
-    await signal.loadSessionStore(storePath);
+    expect((await signal.loadSessionStore(storePath)).loaded, isTrue);
   }
 
   /// The receive order. [crashBeforeCommit]: the process dies after the
@@ -112,27 +113,39 @@ class _Receiver {
       return _Outcome.rejected;
     }
 
-    // 3. Decrypt, keeping the plaintext under the record key.
-    Uint8List? plaintext;
-    try {
-      final type = signal.resolveSealedMessageType(
-          unsealed.drCiphertext, unsealed.senderIdentityKey);
-      plaintext = await signal.decryptMessage(
-        senderId: unsealed.senderSnowchatId,
-        deviceId: unsealed.senderDeviceId,
-        ciphertext: unsealed.drCiphertext,
-        messageType: type,
-        certifiedIdentityKey: unsealed.senderIdentityKey,
-        envelopeDeviceId: unsealed.senderDeviceId,
-        keepOpenedAs: unsealed.recordKey,
-      );
-    } on DuplicateMessageException {
-      plaintext = signal.openedFor(unsealed.recordKey);
-    } on DuplicatePreKeyMessageException catch (e) {
-      plaintext = e.alreadySeen ? signal.openedFor(unsealed.recordKey) : null;
-      if (!e.alreadySeen) return _fail(unsealed);
-    } on Object {
-      return _fail(unsealed);
+    // 3. Opened by an earlier delivery whose result was never stored? Then
+    // that plaintext; else decrypt, keeping it under the record key.
+    var plaintext = await signal.openedFor(unsealed.recordKey);
+    if (plaintext == null) {
+      try {
+        plaintext = await signal.decryptMessage(
+          senderId: unsealed.senderSnowchatId,
+          deviceId: unsealed.senderDeviceId,
+          ciphertext: unsealed.drCiphertext,
+          messageType: signal.resolveSealedMessageType(
+              unsealed.drCiphertext, unsealed.senderIdentityKey),
+          certifiedIdentityKey: unsealed.senderIdentityKey,
+          envelopeDeviceId: unsealed.senderDeviceId,
+          keepOpenedAs: unsealed.recordKey,
+        );
+      } on DuplicateMessageException {
+        // A copy of a message that was handled: nothing to do.
+      } on DuplicatePreKeyMessageException catch (e) {
+        if (!e.alreadySeen) return _fail(unsealed, refusal: e.refusal);
+      } on SignalStoreUnavailable {
+        return _Outcome.notAcknowledged;
+      } on SignalNotReady {
+        return _Outcome.notAcknowledged;
+      } on SignalProtocolException catch (e) {
+        if (e.code == identityStoreTransientCode) {
+          return _Outcome.notAcknowledged;
+        }
+        return _fail(unsealed);
+      } on MessageKeyEvictedException {
+        return _fail(unsealed);
+      } on MessageGapException {
+        return _fail(unsealed);
+      }
     }
 
     if (crashBeforeCommit) {
@@ -162,12 +175,14 @@ class _Receiver {
     return outcome;
   }
 
-  Future<_Outcome> _fail(UnsealedMessage unsealed) async {
+  /// The message is lost: shown so, once, when its sender is known.
+  Future<_Outcome> _fail(UnsealedMessage unsealed,
+      {RefusedFirstMessage? refusal}) async {
     if (!await signal.attributeFailure(
         unsealed.senderSnowchatId, unsealed.senderIdentityKey)) {
       return _Outcome.unattributed; // acknowledged, nothing recorded
     }
-    signal.forgetOpened(unsealed.recordKey);
+    if (refusal != null) await signal.refusalShown(refusal);
     await sealed.markConsumed(unsealed);
     return _Outcome.lostAttributed;
   }
@@ -260,8 +275,8 @@ void main() {
     await receiver.restart();
     expect(await receiver.receive(e), _Outcome.applied);
     expect(receiver.appliedLog, ['one', 'two']);
-    expect(
-        receiver.signal.openedFor(SealedSenderService.recordKeyOf(e)!), isNull);
+    expect(await receiver.signal.openedFor(SealedSenderService.recordKeyOf(e)!),
+        isNull);
   });
 
   test(

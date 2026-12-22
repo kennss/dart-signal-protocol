@@ -29,7 +29,10 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-11-10
-/// @lastUpdated 2026-11-23 (backport SnowChat 0aa549b — legacy TOFU removed: no pending key
+/// @lastUpdated 2026-12-22 (0.7.0: section() — one operation at a time with an account; the keys of the latched epoch are
+///              remembered after the record is gone (readLatchKeys / writeLatchKeys, optional); remove() first raises
+///              a latch that a failed write left behind; isVouched(), optional). Earlier
+///              2026-11-23 (backport SnowChat 0aa549b — legacy TOFU removed: no pending key
 ///              changes / acceptPendingChange, no importLegacyPin, no one-time IK seeding and its
 ///              metadata primitives, no edLegacySourced, no isPeerVerified / verifiedLookup, no
 ///              legacyKeyChanged / legacyKeyChangeBlocked / interceptionSuspected events;
@@ -41,6 +44,7 @@
 ///  - VerifiedIdentityRecord: per-peer record (+ JSON codec, schema 1)
 ///  - IdentityStoreEvent / IdentityEventKind: user-visible identity events
 ///  - VerifiedIdentityStore: abstract store (storage primitives + policy ops)
+///  - VerifiedIdentityStore.section() / IdentitySection: several steps with one account, nothing in between
 ///  - VerifiedIdentityStore.get()/getFresh(): record lookup
 ///  - VerifiedIdentityStore.latchedEpoch(): highest bound epoch, null if never bound
 ///  - VerifiedIdentityStore.put(): persist a record
@@ -56,9 +60,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'hkdf.dart' show sha256;
 import 'identity_binding.dart';
 import 'identity_binding_exception.dart';
 import 'identity_bytes.dart';
+import 'lanes.dart';
 
 // =============================================================================
 // Record
@@ -253,14 +259,73 @@ class IdentityStoreEvent {
 // Abstract store
 // =============================================================================
 
+/// What may be done to one account inside [VerifiedIdentityStore.section].
+/// Reads bypass caches: another process or isolate may have written.
+class IdentitySection {
+  final VerifiedIdentityStore _store;
+  final String peerId;
+  IdentitySection._(this._store, this.peerId);
+
+  Future<VerifiedIdentityRecord?> record() =>
+      _store.readRecord(peerId, fresh: true);
+  Future<int?> latch() => _store.readLatch(peerId, fresh: true);
+  Future<void> put(VerifiedIdentityRecord record) => _store.writeRecord(record);
+
+  /// Monotonic latch: stores max(current, [epoch]). Never lowers.
+  Future<void> raiseLatch(int epoch) async {
+    if (epoch < 0) throw ArgumentError('latch epoch must be >= 0');
+    final current = await latch();
+    if (current != null && current >= epoch) return;
+    await _store.writeLatch(peerId, epoch);
+  }
+
+  /// The digest of the keys accepted at [epoch], or null.
+  Future<String?> keysAt(int epoch) async {
+    final raw = await _store.readLatchKeys(peerId);
+    return raw != null && raw.startsWith('$epoch:')
+        ? raw.substring('$epoch:'.length)
+        : null;
+  }
+
+  Future<void> writeKeysAt(int epoch, String digest) =>
+      _store.writeLatchKeys(peerId, '$epoch:$digest');
+
+  /// Make up for writes that failed after [record] was put, or that an older
+  /// version did not make: what refuses an older binding, or other keys with
+  /// the same epoch, must not be in the record alone.
+  Future<void> settle(VerifiedIdentityRecord record) async {
+    if (!record.bound) return;
+    final epoch = record.epoch!;
+    if ((await latch() ?? 0) <= epoch && await keysAt(epoch) == null) {
+      await writeKeysAt(epoch,
+          digestOf(record.deviceId!, record.identityKey!, record.ed25519!));
+    }
+    await raiseLatch(epoch);
+  }
+
+  /// What [writeKeysAt] remembers of a device's keys.
+  static String digestOf(
+          String deviceId, Uint8List identityKey, Uint8List ed25519) =>
+      bytesToHexLower(sha256(Uint8List.fromList(
+          [...identityKey, ...ed25519, ...utf8.encode(deviceId)])));
+}
+
 /// Per-peer verified identity store. See the file header for the model.
 ///
 /// Subclasses implement the storage primitives ([readRecord], [writeRecord],
-/// [deleteRecord], [readLatch], [writeLatch]). Everything else is policy
-/// implemented here and should not be overridden.
+/// [deleteRecord], [readLatch], [writeLatch], and — recommended —
+/// [readLatchKeys] / [writeLatchKeys]). Everything else is policy implemented
+/// here and should not be overridden, except [isVouched].
+///
+/// Operations with one account run one after another ([section]). The
+/// primitives run inside that lane, and [SignalProtocolService] holds its own
+/// locks while it waits for them: they must not call back into this store's
+/// other methods or into the service.
 abstract class VerifiedIdentityStore {
   /// Peer-id scheme used to check account keys against peer ids.
   final IdentityIdScheme idScheme;
+
+  final OperationLanes _lanes = OperationLanes(LockRank.identity);
 
   final StreamController<IdentityStoreEvent> _events =
       StreamController<IdentityStoreEvent>.broadcast();
@@ -296,6 +361,24 @@ abstract class VerifiedIdentityStore {
   /// greater than the current one (see [raiseLatch]).
   Future<void> writeLatch(String peerId, int epoch);
 
+  /// What [writeLatchKeys] stored for [peerId], or null.
+  Future<String?> readLatchKeys(String peerId) async => null;
+
+  /// Persist [value] next to the latch of [peerId]: which keys were accepted
+  /// at the latched epoch. Like the latch it MUST survive [deleteRecord].
+  ///
+  /// Optional: a store that keeps nothing here still refuses every epoch below
+  /// the latch, but after [remove] it accepts ANY keys at exactly the latched
+  /// epoch — two bindings the account signed with one epoch can then be
+  /// swapped by a server.
+  Future<void> writeLatchKeys(String peerId, String value) async {}
+
+  /// Whether the user of this device chose the account [peerId] (added it,
+  /// wrote to it). Optional; asked only when more than
+  /// [SignalLimits.statesPerDevice] sessions are kept on the device: accounts
+  /// that were not chosen lose theirs first. The default says no for all.
+  Future<bool> isVouched(String peerId) async => false;
+
   // ---------------------------------------------------------------------------
   // Events
   // ---------------------------------------------------------------------------
@@ -317,6 +400,13 @@ abstract class VerifiedIdentityStore {
   // Reads
   // ---------------------------------------------------------------------------
 
+  /// [body] with nothing else done to [peerId] through this store meanwhile.
+  /// Inside it, use only the section: the store's own methods would wait for
+  /// it, and throw a [StateError].
+  Future<T> section<T>(
+          String peerId, Future<T> Function(IdentitySection s) body) =>
+      _lanes.run(peerId, () => body(IdentitySection._(this, peerId)));
+
   /// Record for [peerId], or null.
   Future<VerifiedIdentityRecord?> get(String peerId) async {
     if (peerId.isEmpty) return null;
@@ -326,29 +416,28 @@ abstract class VerifiedIdentityStore {
   /// Like [get] but bypasses caches. Used before destructive decisions.
   Future<VerifiedIdentityRecord?> getFresh(String peerId) async {
     if (peerId.isEmpty) return null;
-    return readRecord(peerId, fresh: true);
+    return section(peerId, (s) => s.record());
   }
 
   /// Highest accepted binding epoch for [peerId]; null when the peer never
   /// proved a binding.
   Future<int?> latchedEpoch(String peerId, {bool fresh = false}) async {
     if (peerId.isEmpty) return null;
-    return readLatch(peerId, fresh: fresh);
+    if (!fresh) return readLatch(peerId);
+    return section(peerId, (s) => s.latch());
   }
 
   // ---------------------------------------------------------------------------
   // Writes
   // ---------------------------------------------------------------------------
 
-  Future<void> put(VerifiedIdentityRecord record) => writeRecord(record);
+  Future<void> put(VerifiedIdentityRecord record) =>
+      section(record.peerId, (s) => s.put(record));
 
   /// Monotonic latch: stores max(current, [epoch]). Never lowers.
   Future<void> raiseLatch(String peerId, int epoch) async {
     if (peerId.isEmpty) return;
-    if (epoch < 0) throw ArgumentError('latch epoch must be >= 0');
-    final current = await readLatch(peerId, fresh: true);
-    if (current != null && current >= epoch) return;
-    await writeLatch(peerId, epoch);
+    await section(peerId, (s) => s.raiseLatch(epoch));
   }
 
   /// Drop the record for [peerId] (contact removed / chat deleted). The latch
@@ -356,7 +445,12 @@ abstract class VerifiedIdentityStore {
   /// silently downgraded to an unbound key afterwards.
   Future<void> remove(String peerId) async {
     if (peerId.isEmpty) return;
-    await deleteRecord(peerId);
+    await section(peerId, (s) async {
+      // What only the record holds would go with it.
+      final record = await s.record();
+      if (record != null) await s.settle(record);
+      await deleteRecord(peerId);
+    });
   }
 
   /// Pin [accountPublicKey] for [peerId] from an out-of-band source the peer
@@ -369,24 +463,23 @@ abstract class VerifiedIdentityStore {
         idScheme: idScheme)) {
       return false;
     }
-    final existing = await getFresh(peerId);
-    if (existing?.accountPublicKey != null &&
-        !constantTimeEquals(existing!.accountPublicKey, accountPublicKey)) {
-      return false;
-    }
-    final rec = existing == null
-        ? VerifiedIdentityRecord(
-            peerId: peerId,
-            accountPublicKey: Uint8List.fromList(accountPublicKey),
-            updatedAt: DateTime.now().millisecondsSinceEpoch,
-          )
-        : existing.copyWith(
-            accountPublicKey: Uint8List.fromList(accountPublicKey));
-    await put(rec);
-    if (await latchedEpoch(peerId, fresh: true) == null) {
-      await raiseLatch(peerId, 0);
-    }
-    return true;
+    return section(peerId, (s) async {
+      final existing = await s.record();
+      if (existing?.accountPublicKey != null &&
+          !constantTimeEquals(existing!.accountPublicKey, accountPublicKey)) {
+        return false;
+      }
+      await s.put(existing == null
+          ? VerifiedIdentityRecord(
+              peerId: peerId,
+              accountPublicKey: Uint8List.fromList(accountPublicKey),
+              updatedAt: DateTime.now().millisecondsSinceEpoch,
+            )
+          : existing.copyWith(
+              accountPublicKey: Uint8List.fromList(accountPublicKey)));
+      if (await s.latch() == null) await s.raiseLatch(0);
+      return true;
+    });
   }
 
   /// Remember a server-supplied account key for a peer this store has no
@@ -400,12 +493,14 @@ abstract class VerifiedIdentityStore {
         idScheme: idScheme)) {
       return;
     }
-    if (await getFresh(peerId) != null) return;
-    await put(VerifiedIdentityRecord(
-      peerId: peerId,
-      accountPublicKey: Uint8List.fromList(accountPublicKey!),
-      updatedAt: DateTime.now().millisecondsSinceEpoch,
-    ));
+    await section(peerId, (s) async {
+      if (await s.record() != null) return;
+      await s.put(VerifiedIdentityRecord(
+        peerId: peerId,
+        accountPublicKey: Uint8List.fromList(accountPublicKey!),
+        updatedAt: DateTime.now().millisecondsSinceEpoch,
+      ));
+    });
   }
 }
 
@@ -415,12 +510,13 @@ abstract class VerifiedIdentityStore {
 
 /// Non-persistent [VerifiedIdentityStore] for tests, examples and
 /// short-lived tools. Production code MUST persist records AND latches in
-/// secure storage: losing the latch silently re-opens the downgrade window.
+/// secure storage: a lost latch lets older bindings of the account come back.
 class InMemoryVerifiedIdentityStore extends VerifiedIdentityStore {
   InMemoryVerifiedIdentityStore({super.idScheme});
 
   final Map<String, String> _records = {};
   final Map<String, int> _latches = {};
+  final Map<String, String> _latchKeys = {};
 
   @override
   Future<VerifiedIdentityRecord?> readRecord(String peerId,
@@ -454,6 +550,14 @@ class InMemoryVerifiedIdentityStore extends VerifiedIdentityStore {
   @override
   Future<void> writeLatch(String peerId, int epoch) async {
     _latches[peerId] = epoch;
+  }
+
+  @override
+  Future<String?> readLatchKeys(String peerId) async => _latchKeys[peerId];
+
+  @override
+  Future<void> writeLatchKeys(String peerId, String value) async {
+    _latchKeys[peerId] = value;
   }
 
   /// Test hook: overwrite the raw persisted JSON of a record.

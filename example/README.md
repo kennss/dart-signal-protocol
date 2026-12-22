@@ -1,16 +1,27 @@
-# Examples
+# Example
 
-> Examples coming soon.
+`dart_signal_protocol_example.dart` runs two devices in one process:
 
-This directory will contain runnable examples demonstrating how to use
-`dart_signal_protocol` for:
+```bash
+dart run example/dart_signal_protocol_example.dart
+```
 
-- 1:1 message encryption with X3DH session establishment
-- Group message encryption with Sender Key
-- Key rotation when a group member is removed
-- File encryption with XSalsa20-Poly1305
-- Out-of-order message handling
-- Optional debug logging
+It shows, in this order:
 
-If you have ideas for additional examples or want to contribute one,
-please see [CONTRIBUTING.md](../CONTRIBUTING.md) in the project root.
+1. identities: an account key that signs the keys of a device, and the peer id
+   derived from it
+2. a 1:1 session from a prekey bundle, and messages both ways
+3. messages in another order, and one that comes twice
+4. a restart in the middle of the conversation
+5. the Safety Number both sides compute
+6. a group message with a Sender Key
+
+Each message is received in the order the main README asks for: look for a kept
+plaintext first, open, store the text, then let go of the kept copy.
+
+The stores in it are for tests and examples: they hold everything in memory and
+unencrypted. How to write your own is in the main
+[README](../README.md#where-the-11-state-lives); the rules an implementation has
+to follow are written as tests in
+[`test/state_store_contract_test.dart`](../test/state_store_contract_test.dart).
+Sealed Sender is not part of the example; see "Sealed Sender" in the README.

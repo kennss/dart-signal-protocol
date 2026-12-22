@@ -3,7 +3,7 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-04-10
-/// @lastUpdated 2026-11-23 (English-only comments; library directive; analyzer clean). Earlier 2026-04-10
+/// @lastUpdated 2026-12-22 (ed25519PublicKeyToX25519 is gone). Earlier 2026-11-23 (English-only comments; library directive; analyzer clean). Earlier 2026-04-10
 ///
 /// @functions
 ///  - Key pair generation (32 bytes each)
@@ -104,16 +104,6 @@ void main() {
   });
 
   group('Ed25519 -> X25519 conversion', () {
-    test('ed25519PublicKeyToX25519 produces 32-byte output', () {
-      // Generate an Ed25519 key pair via pinenacl
-      final kp = X25519KeyPair.generate();
-      // Use the public key as a stand-in (just verifying the function shape)
-      // For a real test, we need an Ed25519 key
-      // Let's test with known conversion: generate via the library's own SigningKey
-      final output = ed25519PublicKeyToX25519(kp.publicKey);
-      expect(output.length, 32);
-    });
-
     test('ed25519PrivateKeyToX25519 produces 32-byte output', () {
       // Use a random 32-byte seed as Ed25519 private key seed
       final seed = X25519KeyPair.generate().privateKey;

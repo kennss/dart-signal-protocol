@@ -3,13 +3,13 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-03-30
-/// @lastUpdated 2026-11-23 (English-only comments; library directive; analyzer clean). Earlier 2026-04-12
+/// @lastUpdated 2026-12-22 (0.7.0: ed25519PublicKeyToX25519 removed — nothing here used it, and it converted small-order
+///              and mixed-order keys without a word). Earlier 2026-11-23 (English-only comments; library directive; analyzer clean). Earlier 2026-04-12
 ///
 /// @functions
 ///  - X25519KeyPair: X25519 key pair data class
 ///  - X25519KeyPair.generate(): Generate a new X25519 key pair
 ///  - x25519Dh(privateKey, publicKey): raw X25519 DH (crypto_scalarmult)
-///  - ed25519PublicKeyToX25519(ed25519PublicKey): Convert an Ed25519 public key to X25519
 ///  - ed25519PrivateKeyToX25519(ed25519PrivateSeed): Convert an Ed25519 private seed to X25519
 library;
 
@@ -60,16 +60,6 @@ Uint8List x25519Dh(Uint8List privateKey, Uint8List publicKey) {
         'possible small-subgroup attack on remote public key');
   }
   return q;
-}
-
-/// Convert an Ed25519 public key (32 bytes) to an X25519 public key.
-///
-/// Uses pinenacl's TweetNaClExt (battle-tested libsodium port),
-/// not custom BigInt arithmetic.
-Uint8List ed25519PublicKeyToX25519(Uint8List edPublicKey) {
-  final out = Uint8List(32);
-  TweetNaClExt.crypto_sign_ed25519_pk_to_x25519_pk(out, edPublicKey);
-  return out;
 }
 
 /// Convert an Ed25519 private key seed (32 bytes) to an X25519 private key.

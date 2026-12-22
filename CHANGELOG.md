@@ -5,35 +5,111 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.0] - 2026-12-22
 
-Backport of what SnowChat's copy of this code gained after `61d016d` (up to
-`ca4c419`, 2026-12-20). Most of it was already here since 0.6.0. No wire or
-stored-format change.
+The 1:1 session layer is new. `SignalProtocolService` computes every operation
+on a copy, writes all of its changes in one commit, and only then changes its
+memory and returns. The state can live in a transactional database of yours
+(`SignalStateStore`) or, as before, in memory and one encrypted file.
+
+**The wire format does not change: 0.6.0 and 0.7.0 devices talk to each other,
+and a session-store file written by 0.6.0 loads. The API changes; every break is
+listed below with what to write instead.**
+
+This release resolves the findings of an internal audit of the whole library
+(L-01 to L-31), except L-01 and L-09, which need a new protocol version and are
+described in the README (§3) and SECURITY.md (M-3, R-11).
+
+### Breaking — and what to write instead
+
+| 0.6.0 | 0.7.0 |
+|---|---|
+| `SignalProtocolService(clock: …)` | Removed. Call `TrustedTime.sawServer(ms)` with the server's time. **Until it was called in a run nothing is deleted by age.** Tests move `TrustedTime.phone` |
+| `markSignedPreKeyAccepted(id, at)` | `await preKeysAnswered(signedPreKeyId: id, batch: batch.id, accepted: true)`; also for a refusal (`accepted: false`) |
+| `int retireSignedPreKeys(now)` | `await retireSignedPreKeys()` |
+| `generateOneTimePreKeys` returns `List<Map>` | It returns a `OneTimePreKeyBatch`: `.keys` is that list, `.id` goes to `preKeysAnswered` |
+| `Uint8List? openedFor(key)` | `await openedFor(key)` — and ask it **before** `decryptMessage` |
+| `void clearAllSessions()` | `await clearAllSessions()`. The base keys stay: a replay of an old first message still makes no session |
+| `void clearIdentity()` | `await clearIdentity()`. The keys leave memory before it returns, as before |
+| `Future<void> loadSessionStore(path)` | It returns a `SessionStoreLoad`: look at `.status`. It replaces what is in memory; before, it was merged into it |
+| `saveSessionStore(path)` writes over any file | It returns `false` when there is a file this service neither loaded nor wrote. Load it first, or delete it |
+| `archiveDecryptDirty` | `hasUnsavedChanges`; the old name is deprecated |
+| `setStoreEncryptionKey(key)` | The same; another length than 32 bytes is an `ArgumentError`, and the key is copied |
+| `deleteSession` leaves sessions that still open | It removes every session with the device: active, archived and kept under a base key. To keep reading messages under way, use `archiveSession` |
+| `createSession`: a malformed bundle ends with several kinds of errors | One: `SignalProtocolException` with `badPreKeyBundleCode`. Keys must be `Uint8List` of the exact length |
+| A message more than 500 ahead: `SignalProtocolException` | `MessageGapException`. It is not a `SignalProtocolException`: catch it as well |
+| `DuplicatePreKeyMessageException(alreadySeen: false)` once, then `true` | `false` each time, until you call `await refusalShown(e.refusal!)` |
+| — | `SignalStoreUnavailable` and `SignalNotReady` can come out of every operation (with a state store): retry later, never acknowledge |
+| `hasSession`, `encryptMessage`, `decryptMessage` go on when the identity store cannot be read | They throw with `identityStoreTransientCode` |
+| `ed25519PublicKeyToX25519` | Removed: nothing here used it, and it converted small-order and mixed-order keys without an error. There is no replacement |
+| `FileEncryptor.decryptFile` throws a `String` or a `RangeError` | `ArgumentError` for a key that is not 32 bytes, else `StateError` |
+| `SenderKeyFailure` | A new value, `evicted`: add it to an exhaustive `switch`. Such a message is lost, not a copy |
+| Any Sender Key group id | A **new** group id must not contain `':'` (`ArgumentError` / `false`): it could not be told from the sender id. Stored groups go on |
+| `VerifiedIdentityStore` subclass | The primitives now run inside a lock per account: they must not call the store's other methods or the service. New and optional: `readLatchKeys` / `writeLatchKeys` (recommended) and `isVouched` |
 
 ### Added
 
-- **`SignalProtocolService.clearIdentity()`** drops the whole Signal identity
-  from memory: X25519 and Ed25519 keys, registration id, prekeys, sessions,
-  binding, store key. Call it when an account is deleted or switched.
-  `generateIdentityKeyPair()` alone keeps the Ed25519 key it finds, so the next
-  account on the same install shared that key with the deleted one and a
-  directory could link the two.
-- **`prekeyNotDecryptedCode`** (`PREKEY_NOT_DECRYPTED`): the `code` of a
-  well-formed prekey message that no session opens (it was `null`). Do not
-  reset a session for it.
-
-### Changed
-
-- `setIdentityKeyPair` copies both keys and `signingKeySeed` returns a copy, so
-  `clearIdentity()` never wipes a buffer of the caller.
-- A `sealingIdentity` taken before `clearIdentity()` throws `StateError` instead
-  of computing with a zeroed key.
-- The error for a one-time prekey that is no longer held names only the id the
-  sender asked for, not the ids still in the store.
+- **`SignalStateStore`** and `StateRecord`, `StateBatch`, `StateKind`,
+  `SignalStoreUnavailable`, `SignalNotReady`, `StaleSignalGeneration`. The
+  README says how to implement it; `test/state_store_contract_test.dart` has the
+  rules as tests. `SignalStateStoreForTesting` is a map, for tests and examples.
+- `SignalProtocolService(stateStore:)`, `load()`, `isLoaded`, `close()`,
+  `bindIdentity(publicKey)` (removes the state of another identity), `sweep()`.
+- `loadSessionStore` on a service with a state store moves the file into it, in
+  one commit; `SessionStoreLoad.identity` has the identity keys, which the state
+  store does not hold.
+- `signedPreKeyToSendAgain`, `oneTimePreKeysToSendAgain`: what an upload without
+  an answer, or a refused one, left behind.
+- `createSession(unlessActive: true)` returns `false` when a session is there by
+  now. `createSession` returns `Future<bool>`.
+- `refusalShown`, `provedIdentity`, `forgetUnstoredIdentity`,
+  `hasUnsavedChanges`, `baseKeyRetention`, `openedJournalLifetime`.
+- Codes: `badPreKeyBundleCode`, `signedPreKeyNotHeldCode`,
+  `noSessionOpensCode`, `prekeyNotDecryptedCode` (it was `null`).
+- `MessageGapException`, `SignalLimits`, `TrustedTime`.
+- `IdentityBindingV1.nextEpoch(unprovenFloors:)`: an epoch only a server claims
+  counts up to 24 hours ahead.
+- `IdentityAdmission.admitBound(commit: false)` checks without recording.
+- **`clearIdentity()`** drops the whole Signal identity: X25519 and Ed25519 keys,
+  registration id, prekeys, sessions, binding, store key. Call it when an account
+  is deleted or switched. `generateIdentityKeyPair()` alone keeps the Ed25519 key
+  it finds, so the next account on the same install shared that key with the
+  deleted one and a directory could link the two.
 
 ### Security
 
+- **No step is used before it is stored** (L-10). With a state store,
+  `encryptMessage` returns only after the commit. Without one the order is yours:
+  save, then send (README, "Where the 1:1 state lives"). After a crash an
+  unsaved step was taken again, and the receiver dropped the new message as a
+  copy.
+- **Operations no longer overlap** (L-02, L-03, L-26). One operation per account
+  at a time, saves one after another. Overlapping admissions could bring an older
+  identity record back or leave the latch low; the older of two overlapping saves
+  could be the one that stayed on disk. A first message records its sender's
+  identity only once it opened.
+- **A replayed first message is recognised in every spelling of its base key**
+  (L-04). One X25519 point has several encodings; the memory of base keys compared
+  bytes. It now also compares the point. For base keys of a 0.6.0 file whose
+  session is gone only the hash of the bytes is known: another spelling of those
+  can pass until their 16 days are over.
+- **Sessions kept under a base key are subject to the bound identity too**
+  (L-05), and an identity store that cannot be read stops the operation (L-19).
+- **A server cannot use up the epochs of an account** (L-06): see
+  `unprovenFloors`.
+- **The device a binding names must be the device of the session** (L-21), also
+  when no `envelopeDeviceId` is given.
+- **Two bindings with one epoch cannot be swapped after `remove()`** (L-23), if
+  the store implements `writeLatchKeys`.
+- **What one account can make this device keep is bounded** (L-11):
+  `SignalLimits`. Keys of messages that did not come are dropped after the
+  largest Sealed Sender window, 8 days by default (L-15).
+- **One wrong clock no longer deletes anything early** (L-14): ages are measured
+  with the earlier of the device's and the server's time.
+- **A file that could not be read is never replaced** (L-08); temporary files of
+  a save that was cut off are deleted (L-28).
+- **A replaced Sender Key chain of ours loses its signing seed**, also those that
+  earlier versions stored.
 - **A refused message no longer changes the session's skipped message keys.**
   `DoubleRatchetSession.toJson()` returned the session's own `skippedKeys` map,
   so the snapshot that `SignalProtocolService` (and the README recipe for direct
@@ -41,9 +117,9 @@ stored-format change.
   did not authenticate, a message still in flight could be reported as a copy
   and dropped, and a later message could be opened a second time when replayed;
   two sessions with one peer and a late message of the older one were enough,
-  without any forged message. `toJson()` now copies the map. No wire, API or
-  stored-format change. Keys a stored session already kept by mistake stay
-  until they are used or pushed out by the limit. Affects 0.6.0 and earlier.
+  without any forged message. `toJson()` now copies the map. Keys a stored
+  session already kept by mistake stay until they are used, pushed out by the
+  limit or too old. Affects 0.6.0 and earlier.
 - **pinenacl `^0.7.0`.** Upstream released the fixes of R-9 (Ed25519 signing
   gave a wrong S for large secret scalars; `crypto_verify_64` compared 32 of
   64 bytes) and R-10 (field-arithmetic carries and the Salsa20 state not
@@ -51,6 +127,27 @@ stored-format change.
   2026-12-19), code identical to the fork tag `v0.6.0+calidalab.2`. The
   `dependency_overrides` on the fork is no longer needed; on 0.6.0 of this
   package, override `pinenacl: 0.7.0` (SECURITY.md R-9).
+
+### Changed
+
+- An archived session whose hour is over goes on under its base key, also when it
+  ended while the application was closed (L-13); before, it was dropped at load
+  and the peer could not be read until this side wrote.
+- A message refused under a known base key is refused at once when it comes again
+  (L-29).
+- The newest 500 one-time prekeys that a later batch replaced are kept for first
+  messages on their way (L-25).
+- `attributeFailure` is also true for an identity a first message proved in this
+  run with a binding newer than the record.
+- `setIdentityKeyPair` and `setSigningKey` copy the keys, and `signingKeySeed`
+  returns a copy, so `clearIdentity()` never wipes a buffer of the caller. A
+  `sealingIdentity` taken before `clearIdentity()` throws `StateError`.
+- The error for a one-time prekey that is no longer held names only the id the
+  sender asked for, not the ids still in the store.
+- `SenderCertificate.fromBytes` throws `ArgumentError` for an id that is not
+  UTF-8; an expiry that no date has is no longer a `RangeError`.
+- Sender Key: the README said 25,000 late messages can be read; the keys of the
+  last 2,000 skipped messages of a chain are kept (L-30).
 
 ## [0.6.0] - 2026-12-10
 

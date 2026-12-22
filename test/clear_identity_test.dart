@@ -66,11 +66,11 @@ void main() {
     test('nothing of the identity is left', () async {
       final (a, b) = await _pair();
       a.signal.setStoreEncryptionKey(Uint8List(32)..fillRange(0, 32, 7));
-      a.signal.markSignedPreKeyAccepted(1, DateTime.utc(2026, 12, 1));
+      await a.signal.preKeysAnswered(signedPreKeyId: 1, accepted: true);
       await _connect(a, b);
       expect(await a.signal.hasSession(b.peerId, b.deviceId), isTrue);
 
-      a.signal.clearIdentity();
+      await a.signal.clearIdentity();
 
       expect(a.signal.hasIdentityKey, isFalse);
       expect(a.signal.identityPublicKey, isNull);
@@ -95,7 +95,7 @@ void main() {
 
       final (a, _) = await _pair();
       final ik = a.signal.identityPublicKey, edKey = a.signal.verifyKey;
-      a.signal.clearIdentity();
+      await a.signal.clearIdentity();
       await a.signal.generateIdentityKeyPair();
       expect(a.signal.identityPublicKey, isNot(equals(ik)));
       expect(a.signal.verifyKey, isNot(equals(edKey)));
@@ -106,7 +106,7 @@ void main() {
       addTearDown(() => dir.delete(recursive: true));
       final (a, _) = await _pair();
       a.signal.setStoreEncryptionKey(Uint8List(32)..fillRange(0, 32, 7));
-      a.signal.clearIdentity();
+      await a.signal.clearIdentity();
       final path = '${dir.path}/store.bin';
       expect(await a.signal.saveSessionStore(path), isFalse);
       expect(File(path).existsSync(), isFalse);
@@ -121,7 +121,7 @@ void main() {
       a.signal.setStoreEncryptionKey(storeKey);
       final seed = a.signal.signingKeySeed!;
 
-      a.signal.clearIdentity();
+      await a.signal.clearIdentity();
 
       expect(priv, a.identityPrivateKey);
       expect(priv.any((b) => b != 0), isTrue);
@@ -133,13 +133,13 @@ void main() {
       final (a, b) = await _pair();
       final held = a.signal.sealingIdentity!;
       expect(held.dh(b.identityKey), hasLength(32));
-      a.signal.clearIdentity();
+      await a.signal.clearIdentity();
       expect(() => held.dh(b.identityKey), throwsStateError);
     });
 
     test('a new identity on the same service talks again', () async {
       final (a, b) = await _pair();
-      b.signal.clearIdentity();
+      await b.signal.clearIdentity();
       await b.signal.generateIdentityKeyPair();
       await b.signal.generateSignedPreKey(1);
       final bundle = await b.signal.getPreKeyBundle();

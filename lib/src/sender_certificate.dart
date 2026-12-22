@@ -3,7 +3,7 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-04-11
-/// @lastUpdated 2026-12-10 (0.6.0, backport SnowChat 61d016d: verify(atMs:) judges the expiry at a given time —
+/// @lastUpdated 2026-12-22 (0.7.0: a malformed id is an ArgumentError, an expiry no date has no longer a RangeError). Earlier 2026-12-10 (0.6.0, backport SnowChat 61d016d: verify(atMs:) judges the expiry at a given time —
 ///              SealedSenderService passes the server's receive time, clamped (F-20); isFor() — the constant-time
 ///              check of the certificate's identity key a sender runs before encrypting).
 ///              Earlier 2026-11-23 (toString() names no account or device — SnowChat logRef; verify() takes the trusted key list pinned in the caller's build and
@@ -161,8 +161,8 @@ class SenderCertificate {
 
   /// Deserialize a 177-byte binary into a [SenderCertificate].
   ///
-  /// Throws [ArgumentError] if the buffer is the wrong size or the version
-  /// byte is unrecognized.
+  /// Throws [ArgumentError] if the buffer is the wrong size, the version byte
+  /// is unrecognized or an id is not UTF-8.
   factory SenderCertificate.fromBytes(Uint8List bytes) {
     if (bytes.length != senderCertificateLength) {
       throw ArgumentError(
@@ -183,15 +183,11 @@ class SenderCertificate {
     offset += 1;
 
     // [1..36] senderSnowchatId
-    final senderSnowchatId = utf8.decode(
-      bytes.sublist(offset, offset + _snowchatIdLength),
-    );
+    final senderSnowchatId = _id(bytes, offset, _snowchatIdLength);
     offset += _snowchatIdLength;
 
     // [37..72] senderDeviceId
-    final senderDeviceId = utf8.decode(
-      bytes.sublist(offset, offset + _deviceIdLength),
-    );
+    final senderDeviceId = _id(bytes, offset, _deviceIdLength);
     offset += _deviceIdLength;
 
     // [73..104] senderIdentityKey
@@ -251,8 +247,7 @@ class SenderCertificate {
     // 2. Expiry check, at [atMs] when given.
     if ((atMs ?? DateTime.now().millisecondsSinceEpoch) >= expiryMs) {
       throw StateError(
-        'SenderCertificate expired at '
-        '${DateTime.fromMillisecondsSinceEpoch(expiryMs).toIso8601String()}',
+        'SenderCertificate expired at ${_dateOf(expiryMs)}',
       );
     }
 
@@ -286,8 +281,21 @@ class SenderCertificate {
   String toString() =>
       'SenderCertificate(v$version, sender=${_logRef(senderSnowchatId)}, '
       'device=${_logRef(senderDeviceId)}, '
-      'expiry=${DateTime.fromMillisecondsSinceEpoch(expiryMs).toIso8601String()})';
+      'expiry=${_dateOf(expiryMs)})';
 }
+
+String _id(Uint8List bytes, int offset, int length) {
+  try {
+    return utf8.decode(Uint8List.sublistView(bytes, offset, offset + length));
+  } on FormatException {
+    throw ArgumentError('SenderCertificate: an id is not UTF-8');
+  }
+}
+
+/// [ms] as a date, or as it is when no date has it (the field takes any 64 bits).
+String _dateOf(int ms) => ms.abs() <= 8640000000000000
+    ? DateTime.fromMillisecondsSinceEpoch(ms).toIso8601String()
+    : '$ms ms';
 
 // ---------------------------------------------------------------------------
 // Big-endian uint64 helpers

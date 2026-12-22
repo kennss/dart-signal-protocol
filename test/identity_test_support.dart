@@ -6,9 +6,8 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-11-10
-/// @lastUpdated 2026-12-10 (TestParty.create() takes the Sealed Sender windows and the opened-journal
-///              limits). Earlier 2026-12-09 (TestParty.create() takes a clock for the service's timers)
-///              Earlier 2026-11-23 (testSenderCertificate(): a server-signed certificate for a party).
+/// @lastUpdated 2026-12-22 (0.7.0: no clock — the tests move TrustedTime). Earlier 2026-12-10 (TestParty.create()
+///              takes the Sealed Sender windows and the opened-journal limits). Earlier 2026-11-23 (testSenderCertificate(): a server-signed certificate for a party).
 ///              Earlier 2026-11-10
 ///
 /// @functions
@@ -73,7 +72,6 @@ class TestParty {
     required int seedByte,
     required String deviceId,
     int opkCount = 3,
-    DateTime Function()? clock,
     SealedTimeWindows sealedWindows = const SealedTimeWindows(),
     OpenedJournalLimits openedJournal = const OpenedJournalLimits(),
   }) async {
@@ -84,13 +82,12 @@ class TestParty {
     final store = InMemoryVerifiedIdentityStore();
     final signal = SignalProtocolService(
       identityStore: store,
-      clock: clock,
       sealedWindows: sealedWindows,
       openedJournal: openedJournal,
     );
     final identity = await signal.generateIdentityKeyPair();
     await signal.generateSignedPreKey(1);
-    final opks = await signal.generateOneTimePreKeys(1, opkCount);
+    final opks = (await signal.generateOneTimePreKeys(1, opkCount)).keys;
     final bundle = await signal.getPreKeyBundle();
     return TestParty._(
       accountSeed: seed,

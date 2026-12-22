@@ -33,7 +33,8 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-11-10
-/// @lastUpdated 2026-11-23 (accountKeyMatchesPeerId doc: no legacy peers — bindings are
+/// @lastUpdated 2026-12-22 (0.7.0: nextEpoch(unprovenFloors:) — an epoch a server only claims counts up to 24 hours
+///              ahead). Earlier 2026-11-23 (accountKeyMatchesPeerId doc: no legacy peers — bindings are
 ///              mandatory). Earlier 2026-11-10
 ///
 /// @functions
@@ -385,12 +386,24 @@ class IdentityBindingV1 {
     );
   }
 
+  /// How far ahead of this device's clock an epoch may lie that somebody else
+  /// only claims: 24 hours.
+  static const Duration unprovenEpochAhead = Duration(hours: 24);
+
   /// Epoch for a newly minted binding: max(nowMs, f + 1 for every non-null
-  /// floor f in [exclusiveFloors]). Pass at least the highest epoch this
-  /// install ever minted and the highest epoch the server reports for the
-  /// whole ACCOUNT (another install of the same account may have minted
-  /// above our local high-water mark; minting below it makes every peer
-  /// reject the new binding as an epoch regression).
+  /// floor f).
+  ///
+  /// [exclusiveFloors]: epochs this device knows — the highest it ever minted,
+  /// and the epoch of a binding of this account that [verify] accepted.
+  ///
+  /// [unprovenFloors]: epochs somebody only claims, such as the account-wide
+  /// maximum a server reports without the signed binding of that epoch. One
+  /// further than [unprovenEpochAhead] ahead of [nowMs] is ignored: taken as it
+  /// is, a server could name an epoch near [maxEpoch] and leave the account no
+  /// epoch to mint. Let the server send the binding itself, verify it, and
+  /// pass its epoch in [exclusiveFloors]: another install of the account may
+  /// have minted above this one's mark, and every peer refuses a binding below
+  /// it.
   ///
   /// Persist the returned epoch as the new local high-water mark BEFORE
   /// signing, so a crash can never re-use an epoch for different keys.
@@ -398,9 +411,15 @@ class IdentityBindingV1 {
   static int nextEpoch({
     required int nowMs,
     Iterable<int?> exclusiveFloors = const [],
+    Iterable<int?> unprovenFloors = const [],
   }) {
     var epoch = nowMs < 0 ? 0 : nowMs;
-    for (final floor in exclusiveFloors) {
+    final farthest = epoch + unprovenEpochAhead.inMilliseconds;
+    for (final floor in [
+      ...exclusiveFloors,
+      for (final f in unprovenFloors)
+        if (f != null && f <= farthest) f,
+    ]) {
       if (floor == null) continue;
       if (floor >= maxEpoch) {
         throw StateError('Identity binding epoch space exhausted');

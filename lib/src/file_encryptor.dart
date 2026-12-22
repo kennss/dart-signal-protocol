@@ -3,7 +3,7 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-03-30
-/// @lastUpdated 2026-11-23 (English-only comments; library directive; analyzer clean). Earlier 2026-03-30
+/// @lastUpdated 2026-12-22 (0.7.0: decryptFile fails with ArgumentError or StateError only). Earlier 2026-11-23 (English-only comments; library directive; analyzer clean). Earlier 2026-03-30
 ///
 /// @functions
 ///  - EncryptedFileResult: Encrypted file result (ciphertext, file key, content hash)
@@ -90,11 +90,19 @@ class FileEncryptor {
   ///
   /// Optionally verify [expectedHash] (SHA-256 of encryptedData) before
   /// decryption for integrity.
+  ///
+  /// Throws [ArgumentError] when [fileKey] is not 32 bytes, [StateError] when
+  /// the data is not the file that was encrypted: too short, another hash, or
+  /// it does not open with the key.
   static Future<Uint8List> decryptFile(
     Uint8List encryptedData,
     Uint8List fileKey, {
     String? expectedHash,
   }) async {
+    if (fileKey.length != 32) {
+      throw ArgumentError('fileKey must be 32 bytes');
+    }
+
     // Verify content hash if provided
     if (expectedHash != null) {
       final actualHash = _bytesToHex(sha256(encryptedData));
@@ -111,17 +119,21 @@ class FileEncryptor {
     const nonceLen = nacl_api.EncryptedMessage.nonceLength;
 
     if (encryptedData.length <= nonceLen) {
-      throw ArgumentError('Encrypted data too short');
+      throw StateError('Encrypted data too short');
     }
 
-    final decrypted = box.decrypt(
-      nacl_api.EncryptedMessage(
-        nonce: encryptedData.sublist(0, nonceLen),
-        cipherText: encryptedData.sublist(nonceLen),
-      ),
-    );
-
-    return Uint8List.fromList(decrypted.toList());
+    try {
+      return Uint8List.fromList(box.decrypt(
+        nacl_api.EncryptedMessage(
+          nonce: encryptedData.sublist(0, nonceLen),
+          cipherText: encryptedData.sublist(nonceLen),
+        ),
+      ));
+    } catch (_) {
+      // pinenacl throws a String for a forged ciphertext, a RangeError for one
+      // shorter than its tag.
+      throw StateError('The file does not open with this key.');
+    }
   }
 
   // -------------------------------------------------------------------------
