@@ -129,7 +129,7 @@ Future<void> lost(UnsealedMessage opened) async {
 }
 ```
 
-Never reset a session on `DuplicateMessageException`, `DuplicatePreKeyMessageException` or `MessageKeyEvictedException`. `attributeFailure` itself throws a transient `SignalProtocolException` (`identityStoreTransientCode`) when the identity store cannot be read — do not acknowledge then either.
+Never reset a session on `DuplicateMessageException`, `DuplicatePreKeyMessageException`, `MessageKeyEvictedException` or a `SignalProtocolException` with `prekeyNotDecryptedCode`. `attributeFailure` itself throws a transient `SignalProtocolException` (`identityStoreTransientCode`) when the identity store cannot be read — do not acknowledge then either.
 
 Keep every record until it expires: store a keyed tag of the sender, not the sender id, and cap records per sender — but never below what an honest sender sends within the window. What the layers below still catch when a record is missing: the Double Ratchet reports a copy only within the session's last 5 ratchet turns (an older copy reads as a failure — and, attributed, as a "lost" message in the sender's name), a prekey message meets its base key, a Sender Key v4 message key reads once.
 

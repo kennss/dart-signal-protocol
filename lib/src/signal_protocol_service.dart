@@ -3,7 +3,11 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-03-29
-/// @lastUpdated 2026-12-10 (0.6.0, backport SnowChat f3d2573 / 61d016d: a copy of a message already opened is a
+/// @lastUpdated 2026-12-22 (backport of SnowChat f239fb4..ca4c419: clearIdentity() — the whole Signal identity leaves
+///              memory, its Ed25519 key included, so the next identity does not reuse it; a prekey message no
+///              session opens carries prekeyNotDecryptedCode; no list of held one-time prekey ids in an error
+///              text. With it: setIdentityKeyPair copies, signingKeySeed returns a copy, a sealing identity of a
+///              cleared key throws). Earlier 2026-12-10 (0.6.0, backport SnowChat f3d2573 / 61d016d: a copy of a message already opened is a
 ///              DuplicateMessageException that the trial loops (active, archived, base-key) never swallow, and a
 ///              message whose skipped key was pushed out a MessageKeyEvictedException; each retained base key
 ///              remembers up to 256 digests of the prekey messages seen under it — DuplicatePreKeyMessageException
@@ -43,6 +47,7 @@
 /// @functions
 ///  - SignalProtocolService: Pure Dart Signal Protocol implementation class
 ///  - SignalProtocolService.generateIdentityKeyPair(): Generate X25519 identity keypair
+///  - SignalProtocolService.clearIdentity(): drop the identity, prekeys, sessions, binding and store key from memory
 ///  - SignalProtocolService.generateSignedPreKey(): Generate a signed prekey
 ///  - SignalProtocolService.generateOneTimePreKeys(): Generate a batch of one-time prekeys (optional Isolate offload)
 ///  - SignalProtocolService.hasOneTimePreKey(keyId): whether a one-time prekey is still held
@@ -530,8 +535,11 @@ class SignalProtocolService {
 
   LocalIdentityBinding? get localIdentityBinding => _localBinding;
 
-  /// Access Ed25519 signing seed (for secure storage backup).
-  Uint8List? get signingKeySeed => _identitySigningKeySeed;
+  /// A copy of the Ed25519 signing seed (for secure storage backup).
+  Uint8List? get signingKeySeed {
+    final seed = _identitySigningKeySeed;
+    return seed == null ? null : Uint8List.fromList(seed);
+  }
 
   /// Access Ed25519 verify key (for secure storage backup).
   Uint8List? get verifyKey => _identityVerifyKey;
@@ -539,11 +547,12 @@ class SignalProtocolService {
   /// Access registration ID (for secure storage backup).
   int? get registrationId => _registrationId;
 
-  /// Restore identity key pair from external storage (secure storage).
+  /// Restore identity key pair from external storage (secure storage). Both
+  /// keys are copied.
   void setIdentityKeyPair(Uint8List publicKey, Uint8List privateKey) {
     _identityKeyPair = X25519KeyPair(
-      publicKey: publicKey,
-      privateKey: privateKey,
+      publicKey: Uint8List.fromList(publicKey),
+      privateKey: Uint8List.fromList(privateKey),
     );
   }
 
@@ -562,6 +571,43 @@ class SignalProtocolService {
     // Do NOT clear _signedPreKeys and _oneTimePreKeys — they are needed
     // by _deriveReceivedSession() to process incoming prekey messages.
     debugPrint('[SignalProtocolService] All sessions cleared (prekeys kept)');
+  }
+
+  /// Drop this device's Signal identity from memory: the X25519 pair and the
+  /// Ed25519 signing key (private parts zeroed), the registration id, every
+  /// signed and one-time prekey with its acceptance record, every session and
+  /// the peer keys learned from them, our binding, and the store key.
+  ///
+  /// Call it when an account is deleted or switched on this install, or when
+  /// the server refuses the identity key. Without it the next
+  /// [generateIdentityKeyPair] makes a new X25519 key but keeps the Ed25519
+  /// key held here, and the directory could link the two identities.
+  ///
+  /// Memory only: delete the session-store file and any copy of the keys in
+  /// secure storage yourself, and let no other call of this service be in
+  /// flight. Then make a new identity, set a new store key and install a new
+  /// binding. A [sealingIdentity] taken before throws [StateError] from now
+  /// on. The [identityStore] (what is known about peers) is not touched.
+  void clearIdentity() {
+    clearAllSessions();
+    _remoteIdentityKeys.clear();
+    _signedPreKeys.clear();
+    _spkAcceptedAtMs.clear();
+    _spkSupersededAtMs.clear();
+    _oneTimePreKeys.clear();
+    final pair = _identityKeyPair;
+    pair?.privateKey.fillRange(0, pair.privateKey.length, 0);
+    _identityKeyPair = null;
+    final seed = _identitySigningKeySeed;
+    seed?.fillRange(0, seed.length, 0);
+    _identitySigningKeySeed = null;
+    _identityVerifyKey = null;
+    _registrationId = null;
+    _localBinding = null;
+    // Not zeroed: setStoreEncryptionKey keeps the caller's own buffer.
+    _storeEncryptionKey = null;
+    _archiveDecryptDirty = false;
+    debugPrint('[SignalProtocolService] Identity cleared');
   }
 
   // ---------------------------------------------------------------------------
@@ -1392,11 +1438,11 @@ class SignalProtocolService {
         // hold. Going ahead with opkPrivate=null would silently drop X3DH from
         // 5-DH to 4-DH while the sender ran the 5-DH path, so both sides would
         // derive different shared secrets and every message would stay
-        // undecryptable until a session reset. Only prekey IDs are logged —
-        // never key material.
+        // undecryptable until a session reset. The text names the id the
+        // sender asked for, never the ids held here.
         throw SignalProtocolException(
           'One-time prekey #$oneTimePreKeyId requested by sender but not in '
-          'local store (available: ${_oneTimePreKeys.keys.toList()}). '
+          'local store. '
           'Refusing X3DH 4-DH fallthrough — would yield a mismatched shared '
           'secret.',
         );
@@ -1729,6 +1775,7 @@ class SignalProtocolService {
         throw SignalProtocolException(
           'Pre-key message for ${_maskSessionKey(sessionKey)} did not '
           'decrypt (a new session and every archived session tried).',
+          code: prekeyNotDecryptedCode,
         );
       }
     }
@@ -2150,6 +2197,7 @@ class SignalProtocolService {
           } on FormatException {
             continue; // one bad entry must not stop the rest of the load
           }
+          _dropOpened(k); // a repeated key must not count its bytes twice
           _openedJournal[k] = _OpenedEntry(plaintext, t);
           _openedJournalBytes += plaintext.length;
         }
@@ -2544,7 +2592,14 @@ class _ServiceSealingIdentity implements SealingIdentity {
   Uint8List get publicKey => Uint8List.fromList(_pair.publicKey);
 
   @override
-  Uint8List dh(Uint8List peerPublic) => x25519Dh(_pair.privateKey, peerPublic);
+  Uint8List dh(Uint8List peerPublic) {
+    // clearIdentity() zeroes the key of a pair handed out before. An all-zero
+    // scalar would still give a DH output — one anybody can compute.
+    if (_pair.privateKey.every((b) => b == 0)) {
+      throw StateError('The identity of this SealingIdentity was cleared');
+    }
+    return x25519Dh(_pair.privateKey, peerPublic);
+  }
 }
 
 /// One entry of the opened journal.
@@ -2612,6 +2667,12 @@ class _TrialDecryptResult {
 /// store could not be read or written): nothing was decided about the peer.
 /// Retry later; do not acknowledge, record or report the message.
 const String identityStoreTransientCode = 'IDENTITY_STORE_TRANSIENT';
+
+/// [SignalProtocolException.code] of a well-formed prekey message that neither
+/// a new session nor an archived one can open. The sender's state and this
+/// device's disagree; a session reset cannot change what this message was
+/// encrypted with, so do not reset for it.
+const String prekeyNotDecryptedCode = 'PREKEY_NOT_DECRYPTED';
 
 class SignalProtocolException implements Exception {
   final String message;

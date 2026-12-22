@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Backport of what SnowChat's copy of this code gained after `61d016d` (up to
+`ca4c419`, 2026-12-20). Most of it was already here since 0.6.0. No wire or
+stored-format change.
+
+### Added
+
+- **`SignalProtocolService.clearIdentity()`** drops the whole Signal identity
+  from memory: X25519 and Ed25519 keys, registration id, prekeys, sessions,
+  binding, store key. Call it when an account is deleted or switched.
+  `generateIdentityKeyPair()` alone keeps the Ed25519 key it finds, so the next
+  account on the same install shared that key with the deleted one and a
+  directory could link the two.
+- **`prekeyNotDecryptedCode`** (`PREKEY_NOT_DECRYPTED`): the `code` of a
+  well-formed prekey message that no session opens (it was `null`). Do not
+  reset a session for it.
+
+### Changed
+
+- `setIdentityKeyPair` copies both keys and `signingKeySeed` returns a copy, so
+  `clearIdentity()` never wipes a buffer of the caller.
+- A `sealingIdentity` taken before `clearIdentity()` throws `StateError` instead
+  of computing with a zeroed key.
+- The error for a one-time prekey that is no longer held names only the id the
+  sender asked for, not the ids still in the store.
+
 ### Security
 
 - **pinenacl `^0.7.0`.** Upstream released the fixes of R-9 (Ed25519 signing
