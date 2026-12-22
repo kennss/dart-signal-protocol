@@ -8,6 +8,10 @@ General Public License v3.0; those releases remain available under it.
 This product depends on pinenacl (https://github.com/ilap/pinenacl-dart),
 Copyright (c) 2018 Pal Dorogi, licensed under the MIT License.
 
+test/fixtures/wycheproof/ holds test vectors from Project Wycheproof
+(https://github.com/C2SP/wycheproof), licensed under the Apache License,
+Version 2.0, unchanged.
+
 The Signal Protocol specifications (https://signal.org/docs/) are published by
 Signal Messenger, LLC. This is an independent implementation written from those
 specifications; it contains no code from libsignal.

@@ -26,9 +26,12 @@ needed. Some particularly valuable contributions:
 - **Security review** of any algorithm in `lib/src/`. The author is
   not a cryptography expert. Even a careful read with a comment like
   "this looks fine" or "this looks suspicious, here's why" is valuable.
-- **Wire format compatibility tests** — verify that messages produced
-  by this library can be decrypted by the official libsignal, and vice
-  versa. This is the single most important thing missing right now.
+- **Behaviour comparison with libsignal** — run the same schedule of
+  sends, losses, reordering, copies, forgeries and session resets
+  through both and compare the outcome of every message (opened,
+  duplicate, refused). The two cannot read each other's messages: the
+  AEAD, the KDF labels and the encoding differ. libsignal is AGPL-3.0,
+  so such a harness lives in its own repository, not here.
 - **Unit tests** — coverage is currently very low. Tests for X25519,
   HKDF, X3DH, Double Ratchet, Sender Key would all be welcome.
 - **Side-channel analysis** — identify any timing-sensitive operations

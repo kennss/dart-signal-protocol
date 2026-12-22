@@ -513,7 +513,7 @@ The library does **not** depend on Flutter. `SignalProtocolService` imports `dar
 - **Networking**: prekey bundle fetch, message delivery, etc., must be handled externally.
 - **PNI (Phone Number Identity)**: Signal's phone-number-decoupled identity system.
 - **ZKGroup / group membership**: zero-knowledge group credentials and membership management (who may receive a Sender Key) are application concerns.
-- **Wire format compatibility with libsignal**: this implementation has been tested against itself.
+- **Wire format compatibility with libsignal**: not a goal. The AEAD, the KDF labels and the message encoding differ, so neither side can read the other's messages or sessions.
 - **A durable consumed-record store**: the interface and the contract are here; the storage is yours (see [`§ Known Risks #2`](#2-sealed-sender-the-consumed-record-is-yours--follow-the-receive-order)).
 - **Identity keys in the Double Ratchet associated data** (planned for 0.7.0 with SnowChat; SECURITY R-2).
 - **Flutter Web support** (see [`§ Known Risks #4`](#4-signalprotocolservice-imports-dartio-flutter-web-builds-will-fail)).
@@ -550,7 +550,7 @@ High-impact contributions:
 
 - **Security review** of any algorithm implementation
 - **Unit tests** for cryptographic edge cases (tampered headers, out-of-order bursts, state-rollback proofs)
-- **Wire format compatibility tests** against libsignal
+- **Behaviour comparison with libsignal**: the same schedule of sends, losses, reordering, copies and resets should give the same outcome per message. The bytes cannot match (see [`§ Known Risks #5`](#5-hkdf-info-labels-are-hardcoded-to-snowchat_)). A harness that links libsignal (AGPL-3.0) has to live outside this repository
 - **Side-channel analysis** of timing-sensitive operations
 - **A durable `ConsumedEnvelopeStore`** reference implementation (addresses `§ Known Risks #2`)
 - **Runnable examples** (the `example/` directory)
@@ -608,7 +608,7 @@ This library is built on the shoulders of:
 - [ ] Configurable HKDF info labels
 - [ ] External third-party security audit
 - [ ] Unit test coverage > 80%
-- [ ] Wire format compatibility tests vs libsignal
+- [ ] Behaviour comparison with libsignal (same message schedule, same outcome; harness outside this repository)
 - [x] pub.dev publication (`0.6.0`)
 - [ ] `1.0.0` after the external audit
 - [ ] Stable `1.0.0` release

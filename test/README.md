@@ -3,6 +3,9 @@
 Unit and integration tests for every module:
 
 - `x25519_test.dart` — X25519 DH and Ed25519 ↔ X25519 conversion
+- `primitives/wycheproof_test.dart` — the Wycheproof edge cases (Ed25519, X25519,
+  HKDF-SHA256, HMAC-SHA256, Ed25519 → X25519), vectors and their source in
+  `fixtures/wycheproof/`
 - `hkdf_test.dart` — SHA-256 (NIST vectors), HMAC-SHA256 (RFC 4231 cases
   1-7), HKDF (RFC 5869 cases 1-3, PRK and OKM), the buffers HKDF wipes
 - `x3dh_test.dart` — key agreement (4-DH / 5-DH)
