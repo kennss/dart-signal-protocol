@@ -3,7 +3,8 @@
 /// @author      Kennt Kim
 /// @company     Calida Lab
 /// @created     2026-03-30
-/// @lastUpdated 2026-12-10 (0.6.0, backport SnowChat 61d016d — Sealed Sender v3 design §7.2, §15.4:
+/// @lastUpdated 2026-12-22 (V-01: toJson() copies skippedKeys — a snapshot taken before a refused message kept following
+///              the session, so the restore brought its changes back). Earlier 2026-12-10 (0.6.0, backport SnowChat 61d016d — Sealed Sender v3 design §7.2, §15.4:
 ///              DuplicateMessageException — a message of the current chain below its counter, or of one of the last
 ///              5 peer ratchet keys (previousRemoteRatchetKeys, persisted), with no skipped key, is refused before
 ///              any state moves, never a reason to ratchet with an old key; skipped keys pushed out by the 500-key
@@ -575,7 +576,10 @@ class DoubleRatchetSession {
         'sendMessageNumber': sendMessageNumber,
         'receiveMessageNumber': receiveMessageNumber,
         'previousSendChainLength': previousSendChainLength,
-        'skippedKeys': skippedKeys,
+        // A copy: the caller's snapshot must not follow the session. decrypt()
+        // moves skipped keys before the AEAD check, and a refused message is
+        // undone from this snapshot (V-01).
+        'skippedKeys': Map<String, String>.of(skippedKeys),
         'isPreKeySession': isPreKeySession,
         if (ephemeralPublicKey != null)
           'ephemeralPublicKey': _bytesToHex(ephemeralPublicKey!),

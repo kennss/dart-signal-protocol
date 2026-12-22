@@ -34,6 +34,16 @@ stored-format change.
 
 ### Security
 
+- **A refused message no longer changes the session's skipped message keys.**
+  `DoubleRatchetSession.toJson()` returned the session's own `skippedKeys` map,
+  so the snapshot that `SignalProtocolService` (and the README recipe for direct
+  callers) restores from had followed the failed attempt. After a message that
+  did not authenticate, a message still in flight could be reported as a copy
+  and dropped, and a later message could be opened a second time when replayed;
+  two sessions with one peer and a late message of the older one were enough,
+  without any forged message. `toJson()` now copies the map. No wire, API or
+  stored-format change. Keys a stored session already kept by mistake stay
+  until they are used or pushed out by the limit. Affects 0.6.0 and earlier.
 - **pinenacl `^0.7.0`.** Upstream released the fixes of R-9 (Ed25519 signing
   gave a wrong S for large secret scalars; `crypto_verify_64` compared 32 of
   64 bytes) and R-10 (field-arithmetic carries and the Salsa20 state not
